@@ -1,0 +1,167 @@
+#include "WinterSettings.h"
+#include "Configuration/ConfigManager.h"
+#include "Engine/GameInstance.h"
+#include "Engine/World.h"
+#include "UObject/UnrealType.h"
+#include "Engine/Engine.h"
+#include "WinterCore.h"
+#include "WinterFactory_ConfigurationStruct.h"
+
+namespace
+{
+	//settings page
+	const FConfigId WinterConfigId{WinterConfigModReference, TEXT("")};
+
+	//limit struct
+	struct FLimit
+	{
+		const TCHAR* Key;
+		float Min;
+		float Max;
+	};
+
+	//slider ranges
+	const FLimit Limits[] =
+	{
+		{ TEXT("SnowTexture"), 0.0f, 2.0f },
+		{ TEXT("FootprintSeconds"), 10.0f, 300.0f },
+		{ TEXT("SnowAmount"), 0.0f, 20.0f },
+		{ TEXT("DriftAmount"), 0.0f, 10.0f },
+		{ TEXT("WeatherSpeed"), 1.0f, 10.0f },
+		{ TEXT("WindBoost"), 0.0f, 5.0f },
+		{ TEXT("AuroraBoost"), 1.0f, 10.0f },
+		{ TEXT("FogBrightness"), 0.0f, 4.0f },
+		{ TEXT("FogNear"), 0.05f, 1.0f },
+		{ TEXT("SkyHistoryRange"), 20.0f, 1000.0f },
+		{ TEXT("SkyPatch"), 0.0f, 1000.0f },
+		{ TEXT("SkyHigh"), 0.01f, 1.0f },
+		{ TEXT("SkyGrain"), 0.5f, 100.0f },
+	};
+
+	const FLimit* FindLimit(const FString& Key)
+	{
+		for (const FLimit& Limit : Limits)
+		{
+			if (Key.Equals(Limit.Key, ESearchCase::IgnoreCase))
+			{
+				return &Limit;
+			}
+		}
+		return nullptr;
+	}
+
+	float ClampToLimit(const FString& Key, const float Number)
+	{
+		const FLimit* Limit = FindLimit(Key);
+		return Limit ? FMath::Clamp(Number, Limit->Min, Limit->Max) : Number;
+	}
+
+	//remove key
+	FString KeyOf(const FProperty* Property)
+	{
+		FString Name = Property->GetName();
+		if (CastField<FBoolProperty>(Property) && Name.Len() > 1 && Name[0] == TEXT('b') && FChar::IsUpper(Name[1]))
+		{
+			Name = Name.RightChop(1);
+		}
+		return Name;
+	}
+
+	//setting by name
+	FProperty* FindSetting(const FString& Key)
+	{
+		for (TFieldIterator<FProperty> It(FWinterSettings::StaticStruct()); It; ++It)
+		{
+			if (KeyOf(*It).Equals(Key, ESearchCase::IgnoreCase))
+			{
+				return *It;
+			}
+		}
+		return nullptr;
+	}
+
+	//read + write any setting type
+	bool GetNumber(const FProperty* Property, const void* Container, double& OutNumber)
+	{
+		if (const FBoolProperty* Bool = CastField<FBoolProperty>(Property))
+		{
+			OutNumber = Bool->GetPropertyValue_InContainer(Container) ? 1.0 : 0.0;
+			return true;
+		}
+		if (const FFloatProperty* Float = CastField<FFloatProperty>(Property))
+		{
+			OutNumber = Float->GetPropertyValue_InContainer(Container);
+			return true;
+		}
+		if (const FIntProperty* Int = CastField<FIntProperty>(Property))
+		{
+			OutNumber = Int->GetPropertyValue_InContainer(Container);
+			return true;
+		}
+		return false;
+	}
+
+	void SetNumber(const FProperty* Property, void* Container, const double Number)
+	{
+		if (const FBoolProperty* Bool = CastField<FBoolProperty>(Property))
+		{
+			Bool->SetPropertyValue_InContainer(Container, Number > 0.5);
+		}
+		else if (const FFloatProperty* Float = CastField<FFloatProperty>(Property))
+		{
+			Float->SetPropertyValue_InContainer(Container, static_cast<float>(Number));
+		}
+		else if (const FIntProperty* Int = CastField<FIntProperty>(Property))
+		{
+			Int->SetPropertyValue_InContainer(Container, FMath::RoundToInt(static_cast<float>(Number)));
+		}
+	}
+
+
+	//settings page -> settings
+	void ApplyConfigPage(const UWorld* World, FWinterSettings& Settings)
+	{
+		const UGameInstance* GameInstance = World ? World->GetGameInstance() : nullptr;
+		UConfigManager* ConfigManager = GameInstance ? GameInstance->GetSubsystem<UConfigManager>() : nullptr;
+		if (!ConfigManager)
+		{
+			return;
+		}
+
+		//defaults first, page overwrites
+		UScriptStruct* PageStruct = FWinterFactory_ConfigurationStruct::StaticStruct();
+		FWinterFactory_ConfigurationStruct Config;
+		for (TFieldIterator<FProperty> It(PageStruct); It; ++It)
+		{
+			double Number = 0.0;
+			if (const FProperty* Setting = FindSetting(It->GetName()))
+			{
+				if (GetNumber(Setting, &Settings, Number))
+				{
+					SetNumber(*It, &Config, Number);
+				}
+			}
+		}
+
+		ConfigManager->FillConfigurationStruct(WinterConfigId, FDynamicStructInfo{PageStruct, &Config});
+
+		//copy back, clamped
+		for (TFieldIterator<FProperty> It(PageStruct); It; ++It)
+		{
+			double Number = 0.0;
+			FProperty* Setting = FindSetting(It->GetName());
+			if (Setting && GetNumber(*It, &Config, Number))
+			{
+				SetNumber(Setting, &Settings, ClampToLimit(KeyOf(Setting), static_cast<float>(Number)));
+			}
+		}
+	}
+}
+
+//current settings
+FWinterSettings FWinterSettings::Read(const UWorld* World)
+{
+	FWinterSettings Settings;
+	ApplyConfigPage(World, Settings);
+	return Settings;
+}
