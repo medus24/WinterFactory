@@ -18,12 +18,12 @@ class UWorld;
 enum class EWinterGroup : uint8
 {
 	None,           //foliage, terrain, etc.
-	Structural,     //beams, pillars, walls, stairs, walkways, pipes, poles
+	Structural,     //beams, pillars, walls, stairs, pipes
 	Foundation,     //foundations + ramps
 	Sign,           //signs (body)
 	Rail,           //rails
 	Production,     //production
-	OtherBuilding,  //extractors, power, belts, wires, signs, stations, etc.
+	OtherBuilding,  //extractors, power, belts, signs, stations
 	FicsmasTree,    //ficsmas trees
 	Vehicle,		//vehicles
 	Item,           //items

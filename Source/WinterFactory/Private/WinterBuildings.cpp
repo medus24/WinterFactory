@@ -52,6 +52,23 @@ namespace
 	}
 }
 
+//edible plants (berry, nut, mushroom)
+namespace
+{
+	bool IsEdiblePlant(const UClass* Class)
+	{
+		static const FName EdibleName(TEXT("BP_Edible_C"));
+		for (const UClass* C = Class; C; C = C->GetSuperClass())
+		{
+			if (C->GetFName() == EdibleName)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
 //group assignment
 EWinterGroup FWinterMarkRules::GetGroup(const UClass* ActorClass)
 {
@@ -64,6 +81,12 @@ EWinterGroup FWinterMarkRules::GetGroup(const UClass* ActorClass)
 	if (IsFicsmasTree(ActorClass))
 	{
 		return EWinterGroup::FicsmasTree;
+	}
+
+	//edible plant
+	if (IsEdiblePlant(ActorClass))
+	{
+		return EWinterGroup::None;
 	}
 
 	//vehicle
@@ -806,7 +829,7 @@ void FWinterStencilMarker::ReapplyForOutline(AActor* Actor, UMeshComponent* Only
 	ApplyToActor(Actor, Info, false);
 }
 
-//tell the material a frosted thing is highlighted
+//highlighted frosted thing
 void FWinterStencilMarker::SetHighlightMark(const EWinterMark Mark)
 {
 	UWorld* Owner = World.Get();

@@ -66,32 +66,33 @@ struct WINTERFACTORY_API FWinterSettings
 	//Hide block texture
 	UPROPERTY() bool bFlatSnow = true;
 
-	//RayTraced Snow
+	//flat snow kinds
+	UPROPERTY() bool bFlatTerrain = false;
+	UPROPERTY() bool bFlatCliffs = false;
+	UPROPERTY() bool bFlatRocks = false;
+	UPROPERTY() bool bFlatTrees = true;
+	UPROPERTY() bool bFlatBushes = true;
+	UPROPERTY() bool bFlatGrass = true;
+	UPROPERTY() bool bFlatPlants = false;
+	UPROPERTY() bool bFlatResourceNodes = true;
+	UPROPERTY() bool bFlatOther = false;
+
+	//Snow hidden under cover
 	UPROPERTY() bool bSkyHide = true;
 
 	//Snow grain [cm]
 	UPROPERTY() float SkyGrain = 5.0f;
 
-	static constexpr float SkySoft = 0.22f;
-
 	//Roof angle
-	UPROPERTY() float SkyHigh = 0.55f;
+	UPROPERTY() float SkyHigh = 0.35f;
 
 	static constexpr float SkyLow = 0.05f;
 
 	//Cover render distance [m]
 	UPROPERTY() float SkyHistoryRange = 250.0f;
 
-	int32 SkyVolumeLevels() const
-	{
-		const float Cell = FMath::Max(SkyVolumeCell, 1.0f);
-		return FMath::Clamp(FMath::CeilToInt(FMath::Log2(FMath::Max(SkyHistoryRange * 100.0f, 1.0f) / (32.0f * Cell))) + 1, 1, 6);
-	}
-
-	//Cover edge [cm]
+	//cover edge length, 120 = normal
 	UPROPERTY() float SkyPatch = 120.0f;
-
-	static constexpr float SkyVolumeCell = 25.0f;
 
 	//Machine heat
 	UPROPERTY() bool bWarmMachines = false;
@@ -106,6 +107,9 @@ struct WINTERFACTORY_API FWinterSettings
 
 	//Snowfall intensity
 	UPROPERTY() float SnowAmount = 2.5f;
+
+	//Snowfall render distance [m]
+	UPROPERTY() float SnowfallRange = 5.0f;
 
 	static constexpr float SnowMin = 2.0f;
 
@@ -123,13 +127,22 @@ struct WINTERFACTORY_API FWinterSettings
 	//Mute rain
 	UPROPERTY() bool bMuteRain = true;
 
+	//weathers with snow
+	UPROPERTY() bool bSnowInClear = true;
+	UPROPERTY() bool bSnowInDefault = true;
+	UPROPERTY() bool bSnowInOvercast = true;
+	UPROPERTY() bool bSnowInWindy = true;
+	UPROPERTY() bool bSnowInLightRain = true;
+	UPROPERTY() bool bSnowInMediumRain = true;
+	UPROPERTY() bool bSnowInHeavyRain = true;
+	UPROPERTY() bool bSnowInThunderstorm = true;
+	UPROPERTY() bool bSnowInRainbow = true;
+	UPROPERTY() bool bSnowInAurora = true;
+
 	//WEATHER
 
 	//Weather variety
 	UPROPERTY() bool bWeatherVariety = true;
-
-	//Weather speed
-	UPROPERTY() float WeatherSpeed = 4.0f;
 
 	//Stronger wind
 	UPROPERTY() bool bStrongerWind = true;

@@ -31,8 +31,21 @@ private:
 
 	void RefreshResetButton();
 
+	//sets all rows
+	void FollowAllSwitch(const TMap<FString, TObjectPtr<UConfigProperty>>& Properties);
+
+	//SML's rows read their values again
+	void RefreshShownValues();
+
 	UFUNCTION()
 	void HandleResetClicked();
+
+	//roll the lists down and up
+	UFUNCTION()
+	void HandleFlatListClicked();
+
+	UFUNCTION()
+	void HandleWeatherListClicked();
 
 	//one setting row
 	struct FRow
@@ -46,6 +59,13 @@ private:
 	TArray<TWeakObjectPtr<UWidget>> Decorations;
 
 	TWeakObjectPtr<UTextBlock> ResetText;
+
+	//row -> list
+	static constexpr int32 Lists = 2;
+	TMap<FString, int32> FoldedKeys;
+	TWeakObjectPtr<UTextBlock> ListName[Lists];    //name on the list row
+	bool bListOpen[Lists] = {};
+	TOptional<bool> LastAllWeathers;    //last switch value
 	double ResetAskedAt = -100.0;
 
 	FTSTicker::FDelegateHandle TickerHandle;

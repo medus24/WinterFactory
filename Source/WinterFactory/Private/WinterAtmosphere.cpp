@@ -6,6 +6,7 @@
 #include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialParameterCollectionInstance.h"
 #include "UObject/UObjectHash.h"
+#include "UObject/UObjectIterator.h"
 #include "EngineUtils.h"
 #include "Components/MeshComponent.h"
 #include "FGSkySphere.h"
@@ -22,7 +23,10 @@
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "NiagaraComponent.h"
+#include "NiagaraEmitter.h"
+#include "NiagaraEmitterHandle.h"
 #include "NiagaraFunctionLibrary.h"
+#include "NiagaraSpriteRendererProperties.h"
 #include "NiagaraSystem.h"
 #include "WinterCore.h"
 
@@ -61,7 +65,7 @@ void FWinterOverlay::Start(UWorld& World, const FWinterSettings& /*Settings*/)
 
 	NewVolume->bUnbound = true;
 	NewVolume->bEnabled = true;
-	NewVolume->BlendWeight = 1.0f;
+	NewVolume->BlendWeight = Presence > 0.0f ? 1.0f : 0.0f;
 	NewVolume->BlendRadius = 0.0f;
 	NewVolume->Priority = 10000.0f;
 	NewVolume->SetActorTickEnabled(false);
@@ -69,6 +73,15 @@ void FWinterOverlay::Start(UWorld& World, const FWinterSettings& /*Settings*/)
 	NewVolume->FinishSpawning(FTransform::Identity);
 
 	Volume = NewVolume;
+}
+
+void FWinterOverlay::SetPresence(const float Value)
+{
+	Presence = Value;
+	if (APostProcessVolume* ActiveVolume = Volume.Get())
+	{
+		ActiveVolume->BlendWeight = Presence > 0.0f ? 1.0f : 0.0f;
+	}
 }
 
 //remove overlay
@@ -329,7 +342,7 @@ void FWinterFog::DriveFog(UExponentialHeightFogComponent& Fog)
 		Density.Base = Fog.FogDensity;
 		Density.bInit = true;
 	}
-	const float WantedDensity = bActive ? CompressedDensity(Density.Base) * DensityScale : Density.Base;
+	const float WantedDensity = bActive ? FMath::Lerp(Density.Base, CompressedDensity(Density.Base) * DensityScale, Presence) : Density.Base;
 	if (!SameValue(Fog.FogDensity, WantedDensity))
 	{
 		Fog.SetFogDensity(WantedDensity);
@@ -342,7 +355,7 @@ void FWinterFog::DriveFog(UExponentialHeightFogComponent& Fog)
 		Color.Base = Fog.FogInscatteringLuminance;
 		Color.bInit = true;
 	}
-	const FLinearColor WantedColor = bActive ? CorrectedColor(Color.Base, Current.FogColorKeep, Current.FogBrightness) : Color.Base;
+	const FLinearColor WantedColor = bActive ? FMath::Lerp(Color.Base, CorrectedColor(Color.Base, Current.FogColorKeep, Current.FogBrightness), Presence) : Color.Base;
 	if (!SameColor(Fog.FogInscatteringLuminance, WantedColor))
 	{
 		Fog.SetFogInscatteringColor(WantedColor);
@@ -369,7 +382,7 @@ void FWinterFog::PushToMaterial(const UExponentialHeightFogComponent& Fog)
 	Now.Max = Fog.FogMaxOpacity;
 	Now.Color = Fog.FogInscatteringLuminance;
 	Now.WeatherScale = WeatherScale;
-	Now.AltitudeFog = Current.bAltitudeFog ? 1.0f : 0.0f;
+	Now.AltitudeFog = Current.bAltitudeFog ? Presence : 0.0f;
 	Now.NearScale = Current.FogNear;
 
 	//only write changes
@@ -408,6 +421,15 @@ namespace
 	//fade snowfall
 	constexpr float SnowEaseSeconds = 20.0f;
 
+	//winter fade for the weather list
+	constexpr float PresenceFadeSeconds = 20.0f;
+
+	//snowfall fade, goes before the ground
+	constexpr float FallingFadeSeconds = 5.0f;
+
+	//game's flake lifetime
+	constexpr float FlakeLifeSeconds = 6.5f;
+
 	//find sky sphere fail delay
 	constexpr float WeatherFindIntervalSeconds = 5.0f;
 
@@ -423,9 +445,11 @@ bool FWinterWeather::IsRunning() const
 //start / apply settings
 void FWinterWeather::Start(UWorld& InWorld, const FWinterSettings& Settings)
 {
-	WeatherSpeed = Settings.WeatherSpeed;
 	bVariety = Settings.bWeatherVariety;
 	AuroraBoostSetting = Settings.AuroraBoost;
+	//a change of the list takes hold at once
+	bSnapPresence |= Allows(Settings, WeatherName) != Allows(Current, WeatherName);
+	Current = Settings;
 	if (IsRunning())
 	{
 		return;
@@ -440,6 +464,7 @@ void FWinterWeather::Start(UWorld& InWorld, const FWinterSettings& Settings)
 	bScaleInitialised = false;
 	bAuroraSearched = false;
 	AuroraFactor = 1.0f;
+	GroundWait = 0.0f;
 
 	PostTickHandle = FWorldDelegates::OnWorldPostActorTick.AddRaw(this, &FWinterWeather::OnPostActorTick);
 	TickStartHandle = FWorldDelegates::OnWorldTickStart.AddRaw(this, &FWinterWeather::OnTickStart);
@@ -470,7 +495,7 @@ void FWinterWeather::Unregister()
 }
 
 //periodic check
-void FWinterWeather::Refresh(const float DeltaSeconds)
+void FWinterWeather::Refresh()
 {
 	if (!IsRunning())
 	{
@@ -488,7 +513,6 @@ void FWinterWeather::Refresh(const float DeltaSeconds)
 		AuroraMaterials.Reset();
 		Target = LookFor(WeatherName, bVariety);
 
-		FindCountdown -= DeltaSeconds;
 		if (FindCountdown <= 0.0f)
 		{
 			FindCountdown = WeatherFindIntervalSeconds;
@@ -505,13 +529,14 @@ void FWinterWeather::Refresh(const float DeltaSeconds)
 			const FString Name = Weather->GetClass()->GetName();
 			if (Name != WeatherName)
 			{
+				//no fade on load
+				bSnapPresence |= WeatherName.IsEmpty();
 				WeatherName = Name;
 				bAuroraWeather = Name.Contains(TEXT("aurora"), ESearchCase::IgnoreCase);
 			}
 		}
 		Target = LookFor(WeatherName, bVariety);
 
-		AuroraCountdown -= DeltaSeconds;
 		AuroraMaterials.RemoveAll([](const FAuroraMaterial& Entry) { return !Entry.Material.IsValid(); });
 		if (AuroraMaterials.IsEmpty() && AuroraCountdown <= 0.0f && (!bAuroraSearched || bAuroraWeather))
 		{
@@ -520,26 +545,72 @@ void FWinterWeather::Refresh(const float DeltaSeconds)
 		}
 	}
 
-	//ease towards target
-	const float TargetAurora = bAuroraWeather ? FMath::Max(AuroraBoostSetting, 1.0f) : 1.0f;
+	Target.Presence = Allows(Current, WeatherName) ? 1.0f : 0.0f;
+	Target.Falling = Target.Presence;
+
+	//first look at once
 	if (!bScaleInitialised)
 	{
 		Look = Target;
-		AuroraFactor = TargetAurora;
+		AuroraFactor = AuroraTarget();
 		bScaleInitialised = true;
+	}
+	if (bSnapPresence)
+	{
+		Look.Presence = Target.Presence;
+		Look.Falling = Target.Falling;
+		GroundWait = 0.0f;
+		bSnapPresence = false;
+	}
+	//world doesn't tick while paused
+	if (OnLookChanged)
+	{
+		OnLookChanged(Look);
+	}
+}
+
+//which switch of the list a weather has
+bool FWinterWeather::Allows(const FWinterSettings& Settings, const FString& WeatherClass)
+{
+	const auto Is = [&WeatherClass](const TCHAR* Part) { return WeatherClass.Contains(Part); };
+	if (Is(TEXT("Thunder")))       return Settings.bSnowInThunderstorm;
+	if (Is(TEXT("Rain_Heavy")))    return Settings.bSnowInHeavyRain;
+	if (Is(TEXT("Rain_Medium")))   return Settings.bSnowInMediumRain;
+	if (Is(TEXT("Rain_Light")))    return Settings.bSnowInLightRain;
+	if (Is(TEXT("Overcast")))      return Settings.bSnowInOvercast;
+	if (Is(TEXT("Windy")))         return Settings.bSnowInWindy;
+	if (Is(TEXT("Default")))       return Settings.bSnowInDefault;
+	if (Is(TEXT("aurora")))        return Settings.bSnowInAurora;
+	if (Is(TEXT("Rainbow")))       return Settings.bSnowInRainbow;
+	if (Is(TEXT("Clear")))         return Settings.bSnowInClear;
+	return true;
+}
+
+void FWinterWeather::Ease(const float DeltaSeconds)
+{
+	const float Alpha = 1.0f - FMath::Exp(-DeltaSeconds / EaseSeconds);
+	Look.FogScale = FMath::Exp(FMath::Lerp(FMath::Loge(Look.FogScale), FMath::Loge(Target.FogScale), Alpha));
+	Look.WindScale = FMath::Lerp(Look.WindScale, Target.WindScale, Alpha);
+	Look.DriftScale = FMath::Lerp(Look.DriftScale, Target.DriftScale, Alpha);
+	Look.DensityScale = FMath::Lerp(Look.DensityScale, Target.DensityScale, Alpha);
+	AuroraFactor = FMath::Lerp(AuroraFactor, AuroraTarget(), Alpha);
+
+	const float SnowAlpha = 1.0f - FMath::Exp(-DeltaSeconds / SnowEaseSeconds);
+	Look.SnowStrength = FMath::Lerp(Look.SnowStrength, Target.SnowStrength, SnowAlpha);
+
+	//snowfall first, ground after
+	if (Look.Falling != Target.Falling)
+	{
+		Look.Falling = FMath::FInterpConstantTo(Look.Falling, Target.Falling, DeltaSeconds, 1.0f / FallingFadeSeconds);
+		GroundWait = FlakeLifeSeconds;
+	}
+	else if (GroundWait > 0.0f)
+	{
+		GroundWait -= DeltaSeconds;
 	}
 	else
 	{
-		const float Delta = FMath::Max(DeltaSeconds, 0.0f);
-		const float Alpha = 1.0f - FMath::Exp(-Delta / EaseSeconds);
-		Look.FogScale = FMath::Exp(FMath::Lerp(FMath::Loge(Look.FogScale), FMath::Loge(Target.FogScale), Alpha));
-		Look.WindScale = FMath::Lerp(Look.WindScale, Target.WindScale, Alpha);
-		Look.DriftScale = FMath::Lerp(Look.DriftScale, Target.DriftScale, Alpha);
-		Look.DensityScale = FMath::Lerp(Look.DensityScale, Target.DensityScale, Alpha);
-		AuroraFactor = FMath::Lerp(AuroraFactor, TargetAurora, Alpha);
-
-		const float SnowAlpha = 1.0f - FMath::Exp(-Delta / SnowEaseSeconds);
-		Look.SnowStrength = FMath::Lerp(Look.SnowStrength, Target.SnowStrength, SnowAlpha);
+		Look.Presence = FMath::FInterpConstantTo(Look.Presence, Target.Presence, DeltaSeconds, 1.0f / PresenceFadeSeconds);
 	}
 }
 
@@ -575,17 +646,17 @@ FWinterWeatherLook FWinterWeather::LookFor(const FString& WeatherClass, const bo
 		Look.DensityScale = Density;
 	};
 
-	if (WeatherClass.Contains(TEXT("Thunder")))            { Make(3.00f, 9.0f, 2.00f, 2.5f, 1.80f); }   // the storm: a whiteout
-	else if (WeatherClass.Contains(TEXT("Rain_Heavy")))    { Make(2.20f, 6.5f, 1.50f, 1.8f, 1.40f); }   // heavy snowfall
+	if (WeatherClass.Contains(TEXT("Thunder")))            { Make(3.00f, 9.0f, 2.00f, 2.5f, 1.80f); }   //storm
+	else if (WeatherClass.Contains(TEXT("Rain_Heavy")))    { Make(2.20f, 6.5f, 1.50f, 1.8f, 1.40f); }   //heavy snowfall
 	else if (WeatherClass.Contains(TEXT("Rain_Medium")))   { Make(1.50f, 4.5f, 1.25f, 1.3f, 1.15f); }
 	else if (WeatherClass.Contains(TEXT("Rain_Light")))    { Make(1.00f, 3.0f, 1.00f, 1.0f, 1.00f); }
-	else if (WeatherClass.Contains(TEXT("Overcast")))      { Make(0.80f, 2.0f, 0.80f, 0.6f, 1.10f); }   // heavy grey sky, still air
-	else if (WeatherClass.Contains(TEXT("Windy_Strong")))  { Make(0.60f, 2.5f, 2.20f, 3.0f, 1.00f); }   // blowing snow
+	else if (WeatherClass.Contains(TEXT("Overcast")))      { Make(0.80f, 2.0f, 0.80f, 0.6f, 1.10f); }   //grey and still
+	else if (WeatherClass.Contains(TEXT("Windy_Strong")))  { Make(0.60f, 2.5f, 2.20f, 3.0f, 1.00f); }   //blowing snow
 	else if (WeatherClass.Contains(TEXT("Windy_Medium")))  { Make(0.60f, 2.5f, 1.70f, 2.0f, 1.00f); }
 	else if (WeatherClass.Contains(TEXT("Windy")))         { Make(0.60f, 2.5f, 1.30f, 1.4f, 1.00f); }
 	else if (WeatherClass.Contains(TEXT("Default")))       { Make(0.55f, 1.0f, 1.00f, 1.0f, 1.00f); }
-	else if (WeatherClass.Contains(TEXT("Clear")) || WeatherClass.Contains(TEXT("Rainbow"))) { Make(0.45f, 0.5f, 0.60f, 0.5f, 0.85f); }   // calm flurries, crisp air (also the aurora and the rainbows)
-	else                                                   { Make(0.45f, 1.0f, 1.00f, 1.0f, 1.00f); }   // anything unknown (also the main menu)
+	else if (WeatherClass.Contains(TEXT("Clear")) || WeatherClass.Contains(TEXT("Rainbow"))) { Make(0.45f, 0.5f, 0.60f, 0.5f, 0.85f); }   //calm flurries, also aurora and rainbows
+	else                                                   { Make(0.45f, 1.0f, 1.00f, 1.0f, 1.00f); }   //unknown and menu
 
 	if (!bVariety)
 	{
@@ -680,6 +751,18 @@ void FWinterWeather::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*TickType*
 		return;
 	}
 
+	//count real time
+	FindCountdown -= DeltaSeconds;
+	AuroraCountdown -= DeltaSeconds;
+	if (bScaleInitialised)
+	{
+		Ease(DeltaSeconds);
+		if (OnLookChanged)
+		{
+			OnLookChanged(Look);
+		}
+	}
+
 	AFGSkySphere* Sky = SkySphere.Get();
 	if (!Sky || !IsValid(Sky))
 	{
@@ -700,32 +783,13 @@ void FWinterWeather::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*TickType*
 			Entry.Base = Value;
 			Entry.bInit = true;
 		}
-		const float Wanted = Entry.Base * AuroraFactor;
+		const float Wanted = Entry.Base * FMath::Lerp(1.0f, AuroraFactor, Look.Presence);
 		if (!SameValue(Value, Wanted))
 		{
 			Material->SetScalarParameterValue(AuroraParameter, Wanted);
 		}
 		Entry.Last = Wanted;
 	}
-
-	if (WeatherSpeed <= 1.001f)
-	{
-		return;
-	}
-
-	//host only
-	if (!Sky->HasAuthority())
-	{
-		return;
-	}
-
-	const double Remaining = Sky->mTimeUntilNextWeatherState;
-	if (Remaining <= 0.0)
-	{
-		return;
-	}
-	//weather change speed edit
-	Sky->mTimeUntilNextWeatherState = static_cast<float>(FMath::Max(0.0, Remaining - static_cast<double>(DeltaSeconds) * (WeatherSpeed - 1.0)));
 }
 
 namespace
@@ -743,28 +807,25 @@ namespace
 	//change drift to cold white
 	const FLinearColor DriftColor(0.95f, 0.97f, 1.0f, 1.0f);
 
-	//snowfall roof ray length
-	constexpr float CoverRayLength = 8000.0f;
+	//half width of the snowfall box
+	constexpr float BoxHalfCm = 1000.0f;
+	//menu box distance
+	constexpr float MenuAheadCm = 500.0f;
 
-	//grid of test points around player
-	constexpr float CoverGridStepCm = 400.0f;
-	constexpr int32 CoverGridSteps = 6;
+	//boxes per side
+	int32 SnowSide(const float Range)
+	{
+		return 1 + FMath::Clamp(FMath::RoundToInt32((Range - 5.0f) / 10.0f), 0, 3);
+	}
 
-	//max box shift
-	constexpr float BoxHalfCm = 500.0f;
-	constexpr float BoxMaxShiftCm = 2000.0f;
+	//drift roof ray
+	constexpr float DriftRayLength = 8000.0f;
+	constexpr float DriftFadeSpeed = 2.0f;
+	constexpr float DriftHideBelow = 0.02f;
 
-	//box move speed
-	constexpr float BoxMoveSpeedCmPerSec = 1000.0f;
-
-	//vertical limit
-	constexpr float CoverOpenLow = 0.15f;
-	constexpr float CoverOpenHigh = 0.75f;
-
-	//cover delay
-	constexpr float CoverFallSpeed = 2.0f;
-	constexpr float CoverRiseSpeed = 1.2f;
-	constexpr float CoverHideBelow = 0.02f;
+	//cover maps of the flake material
+	const FName FlakeRoofParameter(TEXT("CoverRoofMap"));
+	const FName FlakeTerrainParameter(TEXT("CoverTerrainMap"));
 }
 
 bool FWinterSnowfall::IsRunning() const
@@ -784,8 +845,7 @@ void FWinterSnowfall::Start(UWorld& InWorld, const FWinterSettings& Settings)
 	World = &InWorld;
 	Current = Settings;
 	RefreshCount = 0;
-	Cover = CoverTarget = 1.0f;
-	BoxShift = BoxShiftTarget = FVector2D::ZeroVector;
+	DriftCover = DriftCoverTarget = 1.0f;
 	for (FDrivenScalar* Parameter : {&Rain, &WorldWetness, &Snow, &WindStrength, &WindSpeed, &WindMacroStrength, &WindMicroStrength})
 	{
 		Parameter->bInit = false;
@@ -804,6 +864,11 @@ void FWinterSnowfall::Apply(const FWinterSettings& Settings)
 	}
 
 	Current = Settings;
+}
+
+void FWinterSnowfall::SetWeather(const FString& WeatherClass)
+{
+	bWeatherSnows = FWinterWeather::Allows(Current, WeatherClass);
 }
 
 void FWinterSnowfall::SetSnowStrength(const float Strength)
@@ -828,10 +893,13 @@ void FWinterSnowfall::Stop()
 	if (UWorld* Owner = World.Get())
 	{
 		HideOrRestoreRain(false);
+		HideOrRestoreGameSnow(false);
 
-		for (TWeakObjectPtr<UNiagaraComponent>* Slot : {&SnowfallComponent, &DriftComponent})
+		TArray<TWeakObjectPtr<UNiagaraComponent>> Effects = SnowfallComponents;
+		Effects.Add(DriftComponent);
+		for (const TWeakObjectPtr<UNiagaraComponent>& Slot : Effects)
 		{
-			UNiagaraComponent* Component = Slot->Get();
+			UNiagaraComponent* Component = Slot.Get();
 			if (Component && IsValid(Component))
 			{
 				Component->DestroyComponent();
@@ -853,11 +921,15 @@ void FWinterSnowfall::Stop()
 void FWinterSnowfall::Shutdown()
 {
 	Unregister();
+	SwapFlakes(false);
 	World.Reset();
 	Collection.Reset();
-	SnowfallComponent.Reset();
+	SnowfallComponents.Reset();
 	DriftComponent.Reset();
 	HiddenRain.Reset();
+	HiddenSnow.Reset();
+	RainStartSound.Reset();
+	bRainAudioSilenced = false;
 }
 
 void FWinterSnowfall::Unregister()
@@ -901,7 +973,7 @@ UMaterialParameterCollectionInstance* FWinterSnowfall::GetInstance()
 	return Owner->GetParameterCollectionInstance(Asset);
 }
 
-//change a game value, remember the original
+//change a game value, remember it
 void FWinterSnowfall::Drive(UMaterialParameterCollectionInstance& Instance, FDrivenScalar& Parameter, const bool bActive, const float Multiplier, const float Offset) const
 {
 	float Value = 0.0f;
@@ -1007,17 +1079,15 @@ void FWinterSnowfall::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*TickType
 		return;
 	}
 
-	//smooth cover + box shift
-	Cover = FMath::FInterpTo(Cover, CoverTarget, DeltaSeconds, CoverTarget < Cover ? CoverFallSpeed : CoverRiseSpeed);
+	DriftCover = FMath::FInterpTo(DriftCover, DriftCoverTarget, DeltaSeconds, DriftFadeSpeed);
 
-	BoxShift = FMath::Vector2DInterpConstantTo(BoxShift, BoxShiftTarget, DeltaSeconds, BoxMoveSpeedCmPerSec);
 	const APlayerController* Controller = Owner->GetFirstPlayerController();
 	const APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
 	if (const USceneComponent* Root = Pawn ? Pawn->GetRootComponent() : nullptr)
 	{
 		const bool bMenu = IsMenuWorld(*Owner) && Controller->PlayerCameraManager;
 		//menu exception
-		const FVector Centre = bMenu ? Controller->PlayerCameraManager->GetCameraLocation() + Controller->PlayerCameraManager->GetCameraRotation().Vector() * (BoxHalfCm * Current.SnowSize)
+		const FVector Centre = bMenu ? Controller->PlayerCameraManager->GetCameraLocation() + Controller->PlayerCameraManager->GetCameraRotation().Vector() * (MenuAheadCm * Current.SnowSize)
 			: Root->GetComponentLocation();
 		const auto Place = [](UNiagaraComponent& Effect, const FVector& Where)
 		{
@@ -1029,10 +1099,16 @@ void FWinterSnowfall::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*TickType
 			}
 			Effect.SetWorldLocation(Where);
 		};
-		UNiagaraComponent* Snowfall = SnowfallComponent.Get();
-		if (Snowfall && IsValid(Snowfall))
+		const int32 Side = FMath::RoundToInt32(FMath::Sqrt(static_cast<float>(SnowfallComponents.Num())));
+		const double Width = 2.0 * BoxHalfCm * Current.SnowSize;
+		for (int32 Index = 0; Index < SnowfallComponents.Num(); ++Index)
 		{
-			Place(*Snowfall, Centre + FVector(BoxShift.X, BoxShift.Y, 0.0));
+			UNiagaraComponent* Snowfall = SnowfallComponents[Index].Get();
+			if (Snowfall && IsValid(Snowfall))
+			{
+				const double Middle = 0.5 * (Side - 1);
+				Place(*Snowfall, Centre + FVector((Index % Side - Middle) * Width, (Index / Side - Middle) * Width, 0.0));
+			}
 		}
 
 		UNiagaraComponent* Drift = DriftComponent.Get();
@@ -1049,15 +1125,15 @@ void FWinterSnowfall::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*TickType
 		return;
 	}
 
-	const bool bSnow = Current.bSnowfall;
-	const bool bWind = Current.bStrongerWind;
-	const float Boost = Current.WindBoost * WindScale;
+	const bool bSnow = Falls();
+	const bool bWind = Current.bStrongerWind && Presence > 0.0f;
+	const float Boost = FMath::Lerp(1.0f, Current.WindBoost * WindScale, Presence);
 
 	//snow instead of rain
-	Drive(*Instance, Rain, bSnow, 0.0f, 0.0f);
-	Drive(*Instance, WorldWetness, bSnow, 0.0f, 0.0f);
+	Drive(*Instance, Rain, bSnow, 1.0f - Falling, 0.0f);
+	Drive(*Instance, WorldWetness, bSnow, 1.0f - Presence, 0.0f);
 	const float Strength = IsMenuWorld(*Owner) ? MenuSnowStrength : SnowStrength;
-	Drive(*Instance, Snow, bSnow, 0.0f, FMath::Max(Strength * Current.SnowAmount, Current.SnowMin) * Cover);
+	Drive(*Instance, Snow, bSnow, 1.0f - Falling, Falling * FMath::Max(Strength * Current.SnowAmount, Current.SnowMin));
 
 	//more wind
 	Drive(*Instance, WindStrength, bWind, Boost, 0.0f);
@@ -1076,16 +1152,41 @@ void FWinterSnowfall::Refresh()
 	}
 	++RefreshCount;
 
-	const bool bWanted = Current.bSnowfall;
+	const bool bWanted = Falls();
 
-	//hide rain effect
-	if ((RefreshCount % 4) == 1 && (!bWanted || IsMenuWorld(*Owner) || (Rain.bInit && Rain.Base > 0.001f)))
+	//hide rain
+	if (!bWanted || Falling < 1.0f)
 	{
-		HideOrRestoreRain(bWanted);
+		HideOrRestoreRain(false);
+	}
+	else if ((RefreshCount % 4) == 1 && (IsMenuWorld(*Owner) || (Rain.bInit && Rain.Base > 0.001f)))
+	{
+		HideOrRestoreRain(true);
 	}
 
-	ApplyRainMute(bWanted && Current.bMuteRain);
-	ApplyRainAudio(bWanted && Current.bMuteRain);
+	//the game's own ficsmas snowfall
+	if (!bWanted)
+	{
+		HideOrRestoreGameSnow(false);
+	}
+	else if ((RefreshCount % 4) == 1)
+	{
+		HideOrRestoreGameSnow(true);
+	}
+
+	//mute listed rain
+	uint32 List = 0;
+	for (int32 Index = 0; Index < UE_ARRAY_COUNT(WinterGame::WeatherRainClasses); ++Index)
+	{
+		List |= FWinterWeather::Allows(Current, WinterGame::WeatherRainClasses[Index]) ? (1u << Index) : 0u;
+	}
+	if (List != MutedList)
+	{
+		ApplyRainMute(false);
+		MutedList = List;
+	}
+	ApplyRainMute(Current.bSnowfall && Current.bMuteRain);
+	ApplyRainAudio(Current.bSnowfall && bWeatherSnows && Current.bMuteRain);
 
 	//menu exception
 	if (IsMenuWorld(*Owner))
@@ -1098,17 +1199,23 @@ void FWinterSnowfall::Refresh()
 		}
 	}
 
-	//cover check
-	if (bWanted && Current.bSnowfallCover)
+	//drift roof check
+	DriftCoverTarget = 1.0f;
+	const APlayerController* Controller = Owner->GetFirstPlayerController();
+	const APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
+	if (Current.bSnowDrift && Current.bSnowfallCover && Presence > 0.0f && Pawn && Controller->PlayerCameraManager && !IsMenuWorld(*Owner))
 	{
-		float Open = 1.0f;
-		MeasureOpenBox(*Owner, BoxShiftTarget, Open);
-		CoverTarget = FMath::Clamp((Open - CoverOpenLow) / (CoverOpenHigh - CoverOpenLow), 0.0f, 1.0f);
-	}
-	else
-	{
-		CoverTarget = 1.0f;
-		BoxShiftTarget = FVector2D::ZeroVector;
+		FCollisionQueryParams Params(SCENE_QUERY_STAT(WinterDriftCover), /*bTraceComplex=*/false, Pawn);
+		TArray<AActor*> Attached;
+		Pawn->GetAttachedActors(Attached);
+		Params.AddIgnoredActors(Attached);
+		//vehicle != roof
+		if (const AActor* Parent = Pawn->GetAttachParentActor())
+		{
+			Params.AddIgnoredActor(Parent);
+		}
+		const FVector Start = Controller->PlayerCameraManager->GetCameraLocation();
+		DriftCoverTarget = Owner->LineTraceTestByChannel(Start, Start + FVector::UpVector * DriftRayLength, ECC_Visibility, Params) ? 0.0f : 1.0f;
 	}
 
 	UpdateEffects(*Owner);
@@ -1121,11 +1228,12 @@ void FWinterSnowfall::HideOrRestoreRain(const bool bHide)
 	{
 		HiddenRain.RemoveAll([](const TWeakObjectPtr<UNiagaraComponent>& Weak) { return !Weak.IsValid(); });
 
-		ForEachObjectOfClass(UNiagaraComponent::StaticClass(), [this](UObject* Object)
+		const FName RainName(RainSystemName);
+		ForEachObjectOfClass(UNiagaraComponent::StaticClass(), [this, RainName](UObject* Object)
 		{
 			UNiagaraComponent* Component = Cast<UNiagaraComponent>(Object);
 			const UNiagaraSystem* Asset = (Component && IsValid(Component)) ? Component->GetAsset() : nullptr;
-			if (Asset && Component->IsVisible() && Asset->GetName() == RainSystemName && Component->GetWorld() == World.Get())
+			if (Asset && Component->IsVisible() && Asset->GetFName() == RainName && Component->GetWorld() == World.Get())
 			{
 				Component->SetVisibility(false);
 				HiddenRain.AddUnique(Component);
@@ -1145,7 +1253,46 @@ void FWinterSnowfall::HideOrRestoreRain(const bool bHide)
 	}
 }
 
-//rain audio
+//pause the game's ficsmas snowfall
+void FWinterSnowfall::HideOrRestoreGameSnow(const bool bHide)
+{
+	HiddenSnow.RemoveAll([](const TWeakObjectPtr<UNiagaraComponent>& Weak) { return !Weak.IsValid(); });
+	if (!bHide)
+	{
+		for (const TWeakObjectPtr<UNiagaraComponent>& Weak : HiddenSnow)
+		{
+			UNiagaraComponent* Component = Weak.Get();
+			Component->SetPaused(false);
+			Component->SetVisibility(true);
+		}
+		HiddenSnow.Reset();
+		return;
+	}
+
+	const UNiagaraSystem* System = FindObject<UNiagaraSystem>(nullptr, SnowfallSystemPath);
+	if (!System)
+	{
+		return;
+	}
+	ForEachObjectOfClass(UNiagaraComponent::StaticClass(), [this, System](UObject* Object)
+	{
+		UNiagaraComponent* Component = Cast<UNiagaraComponent>(Object);
+		if (!Component || !IsValid(Component) || Component->GetAsset() != System || Component->GetWorld() != World.Get()
+			|| SnowfallComponents.Contains(Component))
+		{
+			return;
+		}
+		//hidden before, started anew
+		if (HiddenSnow.Contains(Component) ? (Component->IsVisible() || !Component->IsPaused()) : Component->IsVisible())
+		{
+			Component->SetVisibility(false);
+			Component->SetPaused(true);
+			HiddenSnow.AddUnique(Component);
+		}
+	}, true);
+}
+
+//rain audio: swap sounds, leave it on
 void FWinterSnowfall::ApplyRainAudio(const bool bMute)
 {
 	UWorld* Owner = World.Get();
@@ -1168,8 +1315,28 @@ void FWinterSnowfall::ApplyRainAudio(const bool bMute)
 			});
 		}
 		RainAudio = System;
+		bRainAudioSilenced = false;    //a new one has its own sounds
+		RainStartSound.Reset();
 	}
-	if (!System)
+	//only on a change
+	if (!System || bMute == bRainAudioSilenced)
+	{
+		return;
+	}
+
+	FObjectProperty* Start = FindFProperty<FObjectProperty>(System->GetClass(), FName(WinterGame::RainStartSoundProperty));
+	FObjectProperty* Stop = FindFProperty<FObjectProperty>(System->GetClass(), FName(WinterGame::RainStopSoundProperty));
+	FSoftObjectProperty* Spots[UE_ARRAY_COUNT(WinterGame::RainSpotSoundProperties)] = {};
+	for (int32 Index = 0; Index < UE_ARRAY_COUNT(Spots); ++Index)
+	{
+		Spots[Index] = FindFProperty<FSoftObjectProperty>(System->GetClass(), FName(WinterGame::RainSpotSoundProperties[Index]));
+		if (!Spots[Index])
+		{
+			return;
+		}
+	}
+	UObject* const Silent = Stop ? Stop->GetObjectPropertyValue_InContainer(System) : nullptr;
+	if (!Start || (bMute && !Silent))
 	{
 		return;
 	}
@@ -1185,20 +1352,38 @@ void FWinterSnowfall::ApplyRainAudio(const bool bMute)
 		System->ProcessEvent(Function, Result);
 		return true;
 	};
+
+	//restart if playing
+	bool bActive = false;
+	Call(WinterGame::RainAudioActiveFunction, &bActive, sizeof(bool));
+	if (bActive)
+	{
+		Call(WinterGame::RainAudioDisableFunction, nullptr, 0);
+	}
 	if (bMute)
 	{
-		bool bActive = false;
-		if (Call(WinterGame::RainAudioActiveFunction, &bActive, sizeof(bool)) && bActive && Call(WinterGame::RainAudioDisableFunction, nullptr, 0))
+		RainStartSound.Reset(Start->GetObjectPropertyValue_InContainer(System));
+		Start->SetObjectPropertyValue_InContainer(System, Silent);
+		for (int32 Index = 0; Index < UE_ARRAY_COUNT(Spots); ++Index)
 		{
-			bRainAudioSilenced = true;
+			RainSpotSounds[Index] = Spots[Index]->GetPropertyValue_InContainer(System);
+			Spots[Index]->SetPropertyValue_InContainer(System, FSoftObjectPtr(Silent));
 		}
-		return;
 	}
-	if (Rain.bInit && Rain.Base > 0.001f)
+	else
+	{
+		Start->SetObjectPropertyValue_InContainer(System, RainStartSound.Get());
+		RainStartSound.Reset();
+		for (int32 Index = 0; Index < UE_ARRAY_COUNT(Spots); ++Index)
+		{
+			Spots[Index]->SetPropertyValue_InContainer(System, RainSpotSounds[Index]);
+		}
+	}
+	if (bActive)
 	{
 		Call(WinterGame::RainAudioEnableFunction, nullptr, 0);
 	}
-	bRainAudioSilenced = false;
+	bRainAudioSilenced = bMute;
 }
 
 //rain weather sounds
@@ -1239,6 +1424,11 @@ void FWinterSnowfall::ApplyRainMute(const bool bMute)
 		TArray<UObject*> Holders;
 		for (const TCHAR* Path : WinterGame::WeatherRainClasses)
 		{
+			//unlisted rain keeps its sound
+			if (!FWinterWeather::Allows(Current, Path))
+			{
+				continue;
+			}
 			if (UClass* RainClass = LoadClass<AActor>(nullptr, Path, nullptr, LOAD_NoWarn | LOAD_Quiet))
 			{
 				Holders.Add(RainClass->GetDefaultObject());
@@ -1356,11 +1546,131 @@ UNiagaraComponent* FWinterSnowfall::EnsureEffect(UWorld& Owner, TWeakObjectPtr<U
 	return Component;
 }
 
+void FWinterSnowfall::SetCoverTextures(UTexture* RoofMap, UTexture* TerrainMap)
+{
+	RoofTexture = RoofMap;
+	TerrainTexture = TerrainMap;
+	if (UMaterialInstanceDynamic* Material = Flakes.Get())
+	{
+		//no map, nothing read
+		if (RoofMap)
+		{
+			Material->SetTextureParameterValue(FlakeRoofParameter, RoofMap);
+		}
+		if (TerrainMap)
+		{
+			Material->SetTextureParameterValue(FlakeTerrainParameter, TerrainMap);
+		}
+	}
+}
+
+//restart effects after the swap
+void FWinterSnowfall::SwapFlakes(const bool bSwap)
+{
+	SwappedRenderers.RemoveAll([](const TWeakObjectPtr<UNiagaraSpriteRendererProperties>& Weak) { return !Weak.IsValid(); });
+	if (bSwap == !SwappedRenderers.IsEmpty())
+	{
+		return;
+	}
+
+	//the effect whose renderer is changed
+	const UNiagaraSystem* Changed = nullptr;
+	if (bSwap)
+	{
+		UNiagaraSystem* System = LoadObject<UNiagaraSystem>(nullptr, SnowfallSystemPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
+		UMaterialInterface* Ours = LoadObject<UMaterialInterface>(nullptr, WinterGame::ModSnowflakeMaterial, nullptr, LOAD_NoWarn | LOAD_Quiet);
+		UMaterialInstanceDynamic* Material = (System && Ours) ? UMaterialInstanceDynamic::Create(Ours, GetTransientPackage()) : nullptr;
+		if (Material)
+		{
+			for (const FNiagaraEmitterHandle& Handle : System->GetEmitterHandles())
+			{
+				const FVersionedNiagaraEmitterData* Data = Handle.GetEmitterData();
+				if (!Data)
+				{
+					continue;
+				}
+				for (UNiagaraRendererProperties* Renderer : Data->GetRenderers())
+				{
+					UNiagaraSpriteRendererProperties* Sprite = Cast<UNiagaraSpriteRendererProperties>(Renderer);
+					if (Sprite && Sprite->Material && Sprite->Material->GetPathName() == WinterGame::SnowflakeMaterial)
+					{
+						GameFlakes.Reset(Sprite->Material);
+						Sprite->Material = Material;
+						SwappedRenderers.Add(Sprite);
+					}
+				}
+			}
+		}
+		if (SwappedRenderers.IsEmpty())
+		{
+			if (!bWarnedFlakes)
+			{
+				bWarnedFlakes = true;
+				UE_LOG(LogWinterFactory, Warning, TEXT("Cover: the snowfall's flake renderer was not found (effect %s, our material %s): the flakes fall through roofs"),
+					System ? TEXT("ok") : TEXT("MISSING"), Ours ? TEXT("ok") : TEXT("MISSING"));
+			}
+			return;
+		}
+		Flakes.Reset(Material);
+		SetCoverTextures(RoofTexture.Get(), TerrainTexture.Get());
+		Changed = System;
+	}
+	else
+	{
+		for (const TWeakObjectPtr<UNiagaraSpriteRendererProperties>& Weak : SwappedRenderers)
+		{
+			UNiagaraSpriteRendererProperties* Sprite = Weak.Get();
+			if (Sprite && Sprite->Material == Flakes.Get())
+			{
+				Sprite->Material = GameFlakes.Get();
+				Changed = Sprite->GetTypedOuter<UNiagaraSystem>();
+			}
+		}
+		SwappedRenderers.Reset();
+		Flakes.Reset();
+		GameFlakes.Reset();
+	}
+
+	//mod's and the game's
+	for (TObjectIterator<UNiagaraComponent> It; It; ++It)
+	{
+		const UWorld* Where = It->GetWorld();
+		if (Changed && It->GetAsset() == Changed && Where && !Where->bIsTearingDown)
+		{
+			const bool bActive = It->IsActive();
+			It->DestroyInstanceNotComponent();
+			if (bActive)
+			{
+				It->Activate(true);
+			}
+		}
+	}
+}
+
 //snowfall + snowdrift
 void FWinterSnowfall::UpdateEffects(UWorld& Owner)
 {
-	if (UNiagaraComponent* Snowfall = EnsureEffect(Owner, SnowfallComponent, SnowfallSystemPath, TEXT("Snowfall"), Current.bSnowfall, bWarnedAsset))
+	SwapFlakes(Falls() && Current.bSnowfallCover);
+
+	//menu has one box
+	const int32 Side = IsMenuWorld(Owner) ? 1 : SnowSide(Current.SnowfallRange);
+	while (SnowfallComponents.Num() > Side * Side)
 	{
+		UNiagaraComponent* Extra = SnowfallComponents.Pop().Get();
+		if (Extra && IsValid(Extra))
+		{
+			Extra->DestroyComponent();
+		}
+	}
+	SnowfallComponents.SetNum(Side * Side);
+
+	for (TWeakObjectPtr<UNiagaraComponent>& Slot : SnowfallComponents)
+	{
+		UNiagaraComponent* Snowfall = EnsureEffect(Owner, Slot, SnowfallSystemPath, TEXT("Snowfall"), Falls(), bWarnedAsset);
+		if (!Snowfall)
+		{
+			continue;
+		}
 		//scale effect to screen
 		if (GEngine && GEngine->GameViewport)
 		{
@@ -1374,117 +1684,18 @@ void FWinterSnowfall::UpdateEffects(UWorld& Owner)
 		{
 			Snowfall->SetRelativeScale3D(Scale);
 		}
-
-		const bool bShow = Cover > CoverHideBelow;
-		if (Snowfall->IsVisible() != bShow)
-		{
-			Snowfall->SetVisibility(bShow);
-		}
 	}
 
 	//snow drift
-	if (UNiagaraComponent* Drift = EnsureEffect(Owner, DriftComponent, DriftSystemPath, TEXT("Snow drift"), Current.bSnowDrift, bWarnedDriftAsset))
+	if (UNiagaraComponent* Drift = EnsureEffect(Owner, DriftComponent, DriftSystemPath, TEXT("Snow drift"), Current.bSnowDrift && Presence > 0.0f, bWarnedDriftAsset))
 	{
 		Drift->SetVariableLinearColor(FName(TEXT("Linear Color")), DriftColor);
-		Drift->SetVariableFloat(FName(TEXT("WindIntensity")), Current.DriftAmount * DriftScale * Cover);
+		Drift->SetVariableFloat(FName(TEXT("WindIntensity")), Current.DriftAmount * DriftScale * DriftCover * Presence);
 		Drift->SetVariableFloat(FName(TEXT("RainAlpha")), 0.0f);
-		const bool bShowDrift = Cover > CoverHideBelow;
+		const bool bShowDrift = DriftCover > DriftHideBelow;
 		if (Drift->IsVisible() != bShowDrift)
 		{
 			Drift->SetVisibility(bShowDrift);
 		}
 	}
-}
-
-//where is open sky around player
-void FWinterSnowfall::MeasureOpenBox(UWorld& Owner, FVector2D& OutShift, float& OutOpenShare) const
-{
-	OutShift = FVector2D::ZeroVector;
-	OutOpenShare = 1.0f;
-
-	const APlayerController* Controller = Owner.GetFirstPlayerController();
-	const APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
-	const APlayerCameraManager* Camera = Controller ? Controller->PlayerCameraManager.Get() : nullptr;
-	if (!Pawn || !Camera || IsMenuWorld(Owner))
-	{
-		return; // the main menu: nothing counts as cover
-	}
-
-	//vehicle != roof
-	FCollisionQueryParams Params(SCENE_QUERY_STAT(WinterSnowfallCover), /*bTraceComplex=*/false, Pawn);
-	TArray<AActor*> Attached;
-	Pawn->GetAttachedActors(Attached);
-	Params.AddIgnoredActors(Attached);
-	if (const AActor* Parent = Pawn->GetAttachParentActor())
-	{
-		Params.AddIgnoredActor(Parent);
-	}
-
-	//vertical roof check
-	const FVector Origin = Camera->GetCameraLocation();
-	const auto IsOpen = [&](const float OffsetX, const float OffsetY)
-	{
-		const FVector Start = Origin + FVector(OffsetX, OffsetY, 0.0f);
-		return !Owner.LineTraceTestByChannel(Start, Start + FVector::UpVector * CoverRayLength, ECC_Visibility, Params);
-	};
-
-	if (IsOpen(0.0f, 0.0f))
-	{
-		return;
-	}
-
-	//find open ground
-	constexpr int32 Side = 2 * CoverGridSteps + 1;
-	bool Open[Side][Side];
-	for (int32 Y = 0; Y < Side; ++Y)
-	{
-		for (int32 X = 0; X < Side; ++X)
-		{
-			Open[Y][X] = IsOpen((X - CoverGridSteps) * CoverGridStepCm, (Y - CoverGridSteps) * CoverGridStepCm);
-		}
-	}
-
-	//find box position
-	const float Half = BoxHalfCm * Current.SnowSize;
-	const int32 MaxStep = FMath::RoundToInt(BoxMaxShiftCm / CoverGridStepCm);
-	float BestScore = -1.0f;
-	float BestShare = 0.0f;
-	FVector2D BestShift = FVector2D::ZeroVector;
-	for (int32 SY = -MaxStep; SY <= MaxStep; ++SY)
-	{
-		for (int32 SX = -MaxStep; SX <= MaxStep; ++SX)
-		{
-			const FVector2D Shift(SX * CoverGridStepCm, SY * CoverGridStepCm);
-			int32 Inside = 0;
-			int32 OpenInside = 0;
-			for (int32 Y = 0; Y < Side; ++Y)
-			{
-				for (int32 X = 0; X < Side; ++X)
-				{
-					const float PX = (X - CoverGridSteps) * CoverGridStepCm;
-					const float PY = (Y - CoverGridSteps) * CoverGridStepCm;
-					if (FMath::Abs(PX - Shift.X) <= Half && FMath::Abs(PY - Shift.Y) <= Half)
-					{
-						++Inside;
-						OpenInside += Open[Y][X] ? 1 : 0;
-					}
-				}
-			}
-			if (Inside == 0)
-			{
-				continue;
-			}
-			const float Share = float(OpenInside) / float(Inside);
-			//nearest box used
-			const float Score = Share - 0.002f * (FMath::Abs(Shift.X) + FMath::Abs(Shift.Y)) / CoverGridStepCm;
-			if (Score > BestScore)
-			{
-				BestScore = Score;
-				BestShare = Share;
-				BestShift = Shift;
-			}
-		}
-	}
-	OutShift = BestShift;
-	OutOpenShare = BestShare;
 }

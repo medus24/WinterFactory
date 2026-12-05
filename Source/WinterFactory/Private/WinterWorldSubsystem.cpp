@@ -1,4 +1,5 @@
 #include "WinterWorldSubsystem.h"
+#include "FGRainOcclusionActor.h"
 #include "Engine/World.h"
 #include "HAL/IConsoleManager.h"
 #include "WinterCore.h"
@@ -34,12 +35,18 @@ void UWinterWorldSubsystem::Deinitialize()
 
 	RestoreCVars();
 
+	if (URainOcclusionWorldSubsystem* Occlusion = GetWorld() ? GetWorld()->GetSubsystem<URainOcclusionWorldSubsystem>() : nullptr)
+	{
+		Occlusion->OnRainOcclusionSceneModified.RemoveDynamic(this, &UWinterWorldSubsystem::OnRainShapesChanged);
+	}
+
 	//stop every feature
 	SnowDecal.Shutdown();
 	GroundMap.Stop();
 	Imprints.Stop();
 	PatternMask.Stop();
-	SkyHistory.Stop();
+	RainMap.Stop();
+	WallMap.Stop();
 	Overlay.Stop();
 	StencilMarker.Shutdown();
 	Fog.Shutdown();
@@ -54,10 +61,30 @@ void UWinterWorldSubsystem::OnWorldBeginPlay(UWorld& InWorld)
 {
 	Super::OnWorldBeginPlay(InWorld);
 
+	//weather look to the features
+	Weather.OnLookChanged = [this](const FWinterWeatherLook& Look)
+	{
+		SnowDecal.SetPresence(Look.Presence);
+		Overlay.SetPresence(Look.Presence);
+		Fog.SetPresence(Look.Presence);
+		Snowfall.SetPresence(Look.Presence);
+		Snowfall.SetFalling(Look.Falling);
+		Fog.SetWeatherScale(Look.FogScale);
+		Fog.SetDensityScale(Look.DensityScale);
+		Snowfall.SetSnowStrength(Look.SnowStrength);
+		Snowfall.SetWeatherLook(Look.WindScale, Look.DriftScale);
+	};
+
 	//first apply
 	CheckTicks = 0;
 	bAssumptionsChecked = false;
 	ApplySettings(FWinterSettings::Read(&InWorld));
+
+	//building shapes changed
+	if (URainOcclusionWorldSubsystem* Occlusion = InWorld.GetSubsystem<URainOcclusionWorldSubsystem>())
+	{
+		Occlusion->OnRainOcclusionSceneModified.AddUniqueDynamic(this, &UWinterWorldSubsystem::OnRainShapesChanged);
+	}
 
 	//settings check 4x per second
 	if (!SettingsTickerHandle.IsValid())
@@ -78,8 +105,13 @@ TStatId UWinterWorldSubsystem::GetStatId() const
 	RETURN_QUICK_DECLARE_CYCLE_STAT(UWinterWorldSubsystem, STATGROUP_Tickables);
 }
 
+void UWinterWorldSubsystem::OnRainShapesChanged()
+{
+	RainMap.MarkShapesChanged();
+}
+
 //periodic check
-bool UWinterWorldSubsystem::CheckSettings(const float DeltaTime)
+bool UWinterWorldSubsystem::CheckSettings(float /*one frame only*/)
 {
 	const FWinterSettings Current = FWinterSettings::Read(GetWorld());
 	if (Current != AppliedSettings)
@@ -90,19 +122,35 @@ bool UWinterWorldSubsystem::CheckSettings(const float DeltaTime)
 	//refresh marks
 	StencilMarker.Refresh();
 
+	//cover maps
+	if (RainMap.IsRunning())
+	{
+		RainMap.Update(AppliedSettings.SkyHistoryRange * 100.0f);
+		SnowDecal.SetCoverTextures(RainMap);
+		Snowfall.SetCoverTextures(RainMap.GetRoofMap(), RainMap.GetTerrainMap());
+	}
+
+	//cover beside walls
+	if (WallMap.IsRunning())
+	{
+		WallMap.Update(AppliedSettings.SkyHistoryRange * 100.0f, WinterEdgeStretch(AppliedSettings.SkyPatch));
+	}
+
 	//keep decal textures up to date
 	if (SnowDecal.IsRunning())
 	{
+		SnowDecal.SetWallTextures(WallMap.GetMap(), WallMap.GetIndex());
 		SnowDecal.SetGroundTextures(Imprints.GetTexture(0), Imprints.GetTexture(1), Imprints.GetFarTexture(), GroundMap.GetHeatTexture(), PatternMask.GetFarTexture(), PatternMask.GetNearTexture());
 	}
 
 	//weather
-	Weather.Refresh(DeltaTime);
-	const FWinterWeatherLook& Look = Weather.GetLook();
-	Fog.SetWeatherScale(Look.FogScale);
-	Fog.SetDensityScale(Look.DensityScale);
-	Snowfall.SetSnowStrength(Look.SnowStrength);
-	Snowfall.SetWeatherLook(Look.WindScale, Look.DriftScale);
+	Weather.Refresh();
+	//winter has faded out, or is coming back
+	if (Weather.IsWinterAway() != bWinterAway)
+	{
+		ApplySettings(Current);
+	}
+	Snowfall.SetWeather(Weather.GetWeatherName());
 	Snowfall.Refresh();
 
 	//game check once after ~7s
@@ -119,23 +167,31 @@ bool UWinterWorldSubsystem::CheckSettings(const float DeltaTime)
 void UWinterWorldSubsystem::ApplySettings(const FWinterSettings& NewSettings)
 {
 	AppliedSettings = NewSettings;
-	//console variables
-	//CustomDepth.Order=0 - stencil ready before the decal
-	//distance field - cover hiding up to 400 m
-	FString NeededCVars;
-	if (NewSettings.bEnabled)
+	UWorld* World = GetWorld();
+
+	//these two also run while away
+	if (World && NewSettings.bEnabled)
 	{
-		NeededCVars = TEXT("r.CustomDepth.Order=0;");
-		if (NewSettings.bSkyHide)
-		{
-			NeededCVars += TEXT("r.AOGlobalDistanceField.FastCameraMode=0;r.AOGlobalDistanceField.NumClipmaps=5;");
-		}
+		Weather.Start(*World, NewSettings);
+		Snowfall.Start(*World, NewSettings);
 	}
+	else
+	{
+		Snowfall.Stop();
+		Weather.Stop();
+	}
+
+	//weather not listed: stop everything
+	const bool bAway = Weather.IsWinterAway();
+	bWinterAway = bAway;
+	const bool bWinter = World && NewSettings.bEnabled && !bAway;
+
+	//stencil ready before the decal
+	const FString NeededCVars = bWinter ? TEXT("r.CustomDepth.Order=0;") : TEXT("");
 	ApplyCVars(NeededCVars);
 
 	//features
-	UWorld* World = GetWorld();
-	if (World && NewSettings.bEnabled)
+	if (bWinter)
 	{
 		if (!Overlay.IsRunning())
 		{
@@ -151,26 +207,27 @@ void UWinterWorldSubsystem::ApplySettings(const FWinterSettings& NewSettings)
 			StencilMarker.Start(*World, NewSettings);
 		}
 
-		//weather, fog, snowfall
-		Weather.Start(*World, NewSettings);
+		//fog
 		Fog.Start(*World, NewSettings);
-		Snowfall.Start(*World, NewSettings);
 
-		//snow cover hiding
-		if (NewSettings.bSkyHide)
+		//cover maps
+		if (NewSettings.bSkyHide || (NewSettings.bSnowfall && NewSettings.bSnowfallCover))
 		{
-			if (SkyHistory.IsRunning())
-			{
-				SkyHistory.Apply(NewSettings);
-			}
-			else
-			{
-				SkyHistory.Start(*World, NewSettings);
-			}
+			RainMap.Start(*World);
 		}
 		else
 		{
-			SkyHistory.Stop();
+			RainMap.Stop();
+		}
+
+		//walls map, not for rain only
+		if (NewSettings.bSkyHide && NewSettings.SkyHigh < WinterRainOnlyAngle)
+		{
+			WallMap.Start(*World);
+		}
+		else
+		{
+			WallMap.Stop();
 		}
 
 		//clear patterns
@@ -192,7 +249,7 @@ void UWinterWorldSubsystem::ApplySettings(const FWinterSettings& NewSettings)
 		{
 			SnowDecal.Start(*World, NewSettings);
 		}
-		SnowDecal.SetSkyHistoryTexture(NewSettings.bSkyHide ? SkyHistory.GetHistoryTexture() : nullptr);
+		SnowDecal.SetCoverTextures(RainMap);
 
 		//footprints
 		if (NewSettings.bFootprints)
@@ -210,13 +267,12 @@ void UWinterWorldSubsystem::ApplySettings(const FWinterSettings& NewSettings)
 	}
 	else
 	{
-		//disabled - everything gone
+		//switched off or away - everything gone
 		Overlay.Stop();
 		StencilMarker.Stop();
 		Fog.Stop();
-		Snowfall.Stop();
-		Weather.Stop();
-		SkyHistory.Stop();
+		RainMap.Stop();
+		WallMap.Stop();
 		SnowDecal.Stop();
 		PatternMask.Stop();
 		GroundMap.Stop();

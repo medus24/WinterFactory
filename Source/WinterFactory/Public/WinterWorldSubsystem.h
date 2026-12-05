@@ -4,6 +4,8 @@
 #include "Containers/Ticker.h"
 #include "Subsystems/WorldSubsystem.h"
 #include "WinterAtmosphere.h"
+#include "WinterRainMap.h"
+#include "WinterWallMap.h"
 #include "WinterSnow.h"
 #include "WinterSettings.h"
 #include "WinterBuildings.h"
@@ -33,6 +35,10 @@ private:
 	//periodic check
 	bool CheckSettings(float DeltaTime);
 
+	//game's shapes changed
+	UFUNCTION()
+	void OnRainShapesChanged();
+
 	//apply settings
 	void ApplySettings(const FWinterSettings& NewSettings);
 
@@ -53,7 +59,8 @@ private:
 	FWinterWeather Weather;             //weather
 	FWinterFog Fog;                     //height fog
 	FWinterSnowfall Snowfall;           //snowfall
-	FWinterSkyHistory SkyHistory;       //snow cover hiding
+	FWinterRainMap RainMap;             //cover: the game's rain maps
+	FWinterWallMap WallMap;             //cover: walls keep the soft snow out
 	FWinterPatternMask PatternMask;     //clear patterns
 	FWinterGroundMap GroundMap;         //warm machines
 	FWinterImprints Imprints;           //footprints
@@ -66,6 +73,8 @@ private:
 	//delay before game check
 	int32 CheckTicks = 0;
 	bool bAssumptionsChecked = false;
+	//stopped by the weather list
+	bool bWinterAway = false;
 
 	//keeps running while paused
 	FTSTicker::FDelegateHandle SettingsTickerHandle;

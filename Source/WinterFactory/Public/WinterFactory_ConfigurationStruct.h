@@ -13,6 +13,12 @@ public:
     bool Enabled{};
 
     UPROPERTY(BlueprintReadWrite)
+    bool Footprints{};
+
+    UPROPERTY(BlueprintReadWrite)
+    float FootprintSeconds{};
+
+    UPROPERTY(BlueprintReadWrite)
     bool FoundationSnow{};
 
     UPROPERTY(BlueprintReadWrite)
@@ -70,9 +76,6 @@ public:
     float SkyPatch{};
 
     UPROPERTY(BlueprintReadWrite)
-    bool Footprints{};
-
-    UPROPERTY(BlueprintReadWrite)
     bool WarmMachines{};
 
     UPROPERTY(BlueprintReadWrite)
@@ -100,9 +103,6 @@ public:
     bool WeatherVariety{};
 
     UPROPERTY(BlueprintReadWrite)
-    float WeatherSpeed{};
-
-    UPROPERTY(BlueprintReadWrite)
     bool StrongerWind{};
 
     UPROPERTY(BlueprintReadWrite)
@@ -124,7 +124,67 @@ public:
     float FogBrightness{};
 
     UPROPERTY(BlueprintReadWrite)
-    float FootprintSeconds{};
+    bool FlatTerrain{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool FlatCliffs{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool FlatRocks{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool FlatTrees{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool FlatBushes{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool FlatGrass{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool FlatPlants{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool FlatResourceNodes{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool FlatOther{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool SnowInClear{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool SnowInDefault{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool SnowInOvercast{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool SnowInWindy{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool SnowInLightRain{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool SnowInMediumRain{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool SnowInHeavyRain{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool SnowInThunderstorm{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool SnowInRainbow{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool SnowInAurora{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool SnowWeathers{};
+
+    UPROPERTY(BlueprintReadWrite)
+    float SnowfallRange{};
 
     /* Retrieves active configuration value and returns object of this struct containing it */
     static FWinterFactory_ConfigurationStruct GetActiveConfig(UObject* WorldContext) {

@@ -8,19 +8,22 @@
 #include "Engine/TextureRenderTarget2D.h"
 #include "UObject/ObjectKey.h"
 #include "WinterSettings.h"
+#include "WinterMoverSnow.h"
+#include "WinterSurfaceCopy.h"
 
 class ADecalActor;
 class UDecalComponent;
 class USkeletalMeshComponent;
 class UPrimitiveComponent;
+class ULightComponent;
 class USceneComponent;
 class UFoliageInstancedStaticMeshComponent;
 class UMaterialParameterCollection;
+class UMaterialParameterCollectionInstance;
 class UMeshComponent;
 class UTexture;
 class UWorld;
-class FWinterSkyHistoryExtension;
-struct FWinterSkyHistoryShared;
+class ULevel;
 class AFGBuildableFactory;
 class APawn;
 class UTexture2D;
@@ -31,6 +34,9 @@ class UMaterialInstanceDynamic;
 class USceneCaptureComponent2D;
 class UTextureRenderTarget2D;
 
+
+//flat snow kinds
+enum class EFlatKind : uint8 { Terrain, Cliffs, Rocks, Trees, Bushes, Grass, Plants, ResourceNodes, Other };
 
 class WINTERFACTORY_API FWinterSnowDecal
 {
@@ -45,16 +51,24 @@ public:
 
 	void Apply(const FWinterSettings& Settings);
 
-	void SetSkyHistoryTexture(UTexture* HistoryTexture);
+	//0 = boxes hidden
+	void SetPresence(float Value);
+
+	void SetCoverTextures(const class FWinterRainMap& Cover);
+	void SetWallTextures(UTexture* Walls, UTexture* Index);
 	void SetGroundTextures(UTexture* ImprintA, UTexture* ImprintB, UTexture* ImprintFar, UTexture* HeatTexture, UTexture* PatternTexture, UTexture* PatternNearTexture);
 
 private:
 	//apply flags every tick
 	bool Tick(float DeltaTime);
 
+	void ShowBox();
+	float Presence = 1.0f;
+
 	UMaterialInstanceDynamic* MakeMaterial(UWorld& World, const FWinterSettings& Settings, FString& OutName) const;
 
 	//material values
+	UMaterialParameterCollectionInstance* GetParameters();
 	void WriteScalar(FName Name, float Value);
 	void WriteParameters(const FWinterSettings& Settings);
 	void ApplyTextures(bool bWantRealSnow);
@@ -74,6 +88,16 @@ private:
 	void ScanCreatures(UWorld& World);
 	void RestoreCreatures();
 
+	//plain snow things, a little each frame
+	void StartNaturalScan(UWorld& World, const FVector& CameraLocation);
+	void StepNaturalScan();
+	void LookAtNatural(AActor& Owner);
+	void FinishNaturalScan();
+	static uint32 FlatMaskOf(const FWinterSettings& Settings);
+	bool KeepsFlat(EFlatKind Kind) const { return (FlatMask & (1u << uint32(Kind))) != 0; }
+	uint32 FlatMask = 0;
+	void RestoreNatural();
+
 	bool bRunning = false;
 
 	//snow textures
@@ -91,6 +115,8 @@ private:
 	bool bPlaced = false;
 	double NextScanTime = 0.0;
 	int32 FoliageIdleScans = 0;
+	double NextFoliageCheck = 0.0;
+	int32 FoliageActorCount = -1;
 
 	//decal
 	TWeakObjectPtr<UWorld> WorldPtr;
@@ -98,7 +124,10 @@ private:
 	TStrongObjectPtr<UMaterialInstanceDynamic> Instance;
 
 	//textures from other features
-	TWeakObjectPtr<UTexture> HistoryTexture;
+	TWeakObjectPtr<UTexture> RoofTexture;
+	TWeakObjectPtr<UTexture> WallTexture;
+	TWeakObjectPtr<UTexture> WallIndexTexture;
+	TWeakObjectPtr<UTexture> TerrainTextures[4];
 	TWeakObjectPtr<UTexture> ImprintTextures[2];
 	TWeakObjectPtr<UTexture> ImprintFarTexture;
 	TWeakObjectPtr<UTexture> HeatTexture;
@@ -133,63 +162,63 @@ private:
 
 	//creature marks (flat snow only)
 	TMap<TWeakObjectPtr<UPrimitiveComponent>, FMeshMark> CreatureMarks;
+
+	//tagged with contact shadows off
+	TMap<TWeakObjectPtr<UPrimitiveComponent>, bool> NaturalTags;
+	static void TagNatural(TMap<TWeakObjectPtr<UPrimitiveComponent>, bool>& Tags, UPrimitiveComponent& Component);
+	TArray<TWeakObjectPtr<UPrimitiveComponent>> PendingNatural;
+	double NextNaturalScan = 0.0;
+	//current scan
+	struct FNaturalFound
+	{
+		TWeakObjectPtr<UPrimitiveComponent> Component;
+		double DistanceSquared;
+	};
+	struct FNaturalLevel
+	{
+		TWeakObjectPtr<const ULevel> Level;
+		int32 Next;
+	};
+	TArray<FNaturalLevel> NaturalLevels;
+	//actors done per level
+	TMap<TWeakObjectPtr<const ULevel>, int32> NaturalDone;
+	int32 NaturalLooks = 0;
+	TArray<FNaturalFound> NaturalFound;
+	FVector NaturalFrom = FVector::ZeroVector;
+	//classes found once per scan
+	TWeakObjectPtr<const UClass> HLODClass;
+	TWeakObjectPtr<const UClass> LandscapeActorClass;
+	TWeakObjectPtr<const UClass> LandscapeComponentClass;
+	TWeakObjectPtr<const UClass> EdibleClass;
+	TMap<TWeakObjectPtr<const UStaticMesh>, EFlatKind> MeshKinds;
+	TMap<TWeakObjectPtr<const UClass>, bool> PlainClasses;
+	int32 NaturalIdleScans = 0;
+
 	TStrongObjectPtr<UMaterialInstanceDynamic> PlayerInstance;
 	FString PlayerName;
 
 	static void RemovePlayerSnow(FPlayerSnow& Snow);
 
+	//snow on movers
+	FWinterMoverSnow MoverSnow;
+
 	//creatures that receive decals
 	TArray<TWeakObjectPtr<UMeshComponent>> ChangedCreatures;
 
-	//second box for moving things (flat snow only)
-	void UpdateMoverPass(const FWinterSettings& Settings);
-	void RemoveMoverPass();
 	static ADecalActor* SpawnBox(UWorld& World, UMaterialInterface& Material);
 	bool bFlatSnow = false;
-	TWeakObjectPtr<ADecalActor> MoverActor;
-	TStrongObjectPtr<UMaterialInstanceDynamic> MoverInstance;
-	FString MoverName;
+
+	//own surface copy
+	FWinterSurfaceCopy SurfaceCopy;
+	void UpdateSurfaceCopy();
+
+	//sun values before
+	void EvenContactShadows(UWorld& World);
+	void RestoreContactShadows();
+	TMap<TWeakObjectPtr<ULightComponent>, float> Suns;
+	double NextSunCheck = 0.0;
 
 	FTSTicker::FDelegateHandle TickerHandle;
-};
-
-//snow cover hiding
-class WINTERFACTORY_API FWinterSkyHistory
-{
-public:
-	FWinterSkyHistory();
-	~FWinterSkyHistory();
-
-	//active check
-	bool IsRunning() const { return bRunning; }
-
-	//start
-	void Start(UWorld& World, const FWinterSettings& Settings);
-
-	//apply settings
-	void Apply(const FWinterSettings& Settings);
-
-	//stop
-	void Stop();
-
-	//texture for the decal
-	UTexture* GetHistoryTexture() const;
-
-private:
-	//make render targets
-	bool MakeTarget(UWorld& World);
-
-	bool bRunning = false;
-	TWeakObjectPtr<UWorld> WorldPtr;
-	float CellCm = 25.0f;
-	int32 Levels = 6;
-
-	TStrongObjectPtr<UTextureRenderTarget2D> History;
-	//render here first, then copy to history
-	TStrongObjectPtr<UTextureRenderTarget2D> Scratch;
-	TStrongObjectPtr<UMaterialInstanceDynamic> Accumulate;
-	TSharedPtr<FWinterSkyHistoryShared, ESPMode::ThreadSafe> Shared;
-	TSharedPtr<FWinterSkyHistoryExtension, ESPMode::ThreadSafe> Extension;
 };
 
 //warm machines
@@ -322,7 +351,7 @@ private:
 	//find movers around player
 	void FindMovers(UWorld& World, const FVector& Around);
 
-	//first person legs copy, seen only by the capture
+	//first person legs copy
 	USkeletalMeshComponent* EnsureStandIn(USkeletalMeshComponent& Source);
 	void RemoveStandIns();
 
@@ -428,6 +457,16 @@ private:
 		TArray<double> Due;        //planned captures
 	};
 
+	//map being taken
+	struct FShot
+	{
+		int32 Level = INDEX_NONE;   //none being taken
+		int32 Picture = 0;
+		FVector2D Center = FVector2D::ZeroVector;
+		float HeightCm = 0.0f;
+		float DepthCm = 0.0f;
+	};
+
 	bool Tick(float DeltaTime);
 
 	//move maps with player
@@ -438,8 +477,8 @@ private:
 
 	void RunDueCaptures(double Now);
 
-	//capture copies and make map
-	void CaptureLevel(int32 LevelIndex);
+	//next picture
+	void TakePicture();
 
 	bool EnsureTargets();
 	bool EnsureCapture();
@@ -471,5 +510,7 @@ private:
 	float CaptureDepthCm = 0.0f;
 	uint32 LastHash = 0;
 	double NextRebuild = 0.0;
+	double NextLook = 0.0;        //next look at the window and the blocks
+	FShot Shot;
 	FTSTicker::FDelegateHandle TickerHandle;
 };

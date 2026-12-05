@@ -1,6 +1,8 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "UObject/StrongObjectPtr.h"
+#include "UObject/SoftObjectPtr.h"
 #include "UObject/WeakObjectPtrTemplates.h"
 #include "Engine/EngineBaseTypes.h"
 #include "WinterSettings.h"
@@ -14,6 +16,8 @@ class AFGSkySphere;
 class UMaterialInstanceDynamic;
 class UMaterialParameterCollectionInstance;
 class UNiagaraComponent;
+class UNiagaraSpriteRendererProperties;
+class UTexture;
 
 //overlay (far snow)
 class WINTERFACTORY_API FWinterOverlay
@@ -28,9 +32,13 @@ public:
 	//remove overlay
 	void Stop();
 
+	//0 = not drawn
+	void SetPresence(float Value);
+
 private:
 
 	TWeakObjectPtr<APostProcessVolume> Volume;
+	float Presence = 1.0f;
 
 };
 
@@ -51,6 +59,8 @@ public:
 	//weather check
 	void SetWeatherScale(float Scale);
 	void SetDensityScale(float Scale);
+	//0 = game's own fog
+	void SetPresence(float Value) { Presence = Value; }
 
 private:
 	struct FTrackedFloat
@@ -106,6 +116,7 @@ private:
 	FWinterSettings Current;
 	float WeatherScale = 0.45f;
 	float DensityScale = 1.0f;
+	float Presence = 1.0f;
 
 	FTrackedFloat Density;
 	FTrackedColor Color;
@@ -133,6 +144,12 @@ struct FWinterWeatherLook
 
 	//fog density multiplyer
 	float DensityScale = 1.0f;
+
+	//0 in unlisted weather
+	float Presence = 1.0f;
+
+	//falling snow, goes first
+	float Falling = 1.0f;
 };
 
 class WINTERFACTORY_API FWinterWeather
@@ -145,10 +162,19 @@ public:
 	void Stop();
 
 	//periodic check
-	void Refresh(float DeltaSeconds);
+	void Refresh();
+
+	//called every frame
+	TFunction<void(const FWinterWeatherLook&)> OnLookChanged;
 
 	//current weather
-	const FWinterWeatherLook& GetLook() const { return Look; }
+	const FString& GetWeatherName() const { return WeatherName; }
+
+	//winter faded out
+	bool IsWinterAway() const { return bScaleInitialised && Look.Presence <= 0.0f && Look.Falling <= 0.0f && Target.Presence <= 0.0f; }
+
+	//weather in the list, unknown counts
+	static bool Allows(const FWinterSettings& Settings, const FString& WeatherClass);
 
 	//return to default
 	void GiveBackGameValues();
@@ -161,6 +187,11 @@ private:
 	void OnPostActorTick(UWorld* TickedWorld, ELevelTick TickType, float DeltaSeconds);
 
 	void Unregister();
+
+	//ease one frame
+	void Ease(float DeltaSeconds);
+
+	float AuroraTarget() const { return bAuroraWeather ? FMath::Max(AuroraBoostSetting, 1.0f) : 1.0f; }
 
 	//find sky sphere
 	bool FindSkySphere();
@@ -196,7 +227,11 @@ private:
 	float AuroraCountdown = 0.0f;
 
 	//settings
-	float WeatherSpeed = 1.0f;
+	FWinterSettings Current;
+	//jump instead of fade
+	bool bSnapPresence = false;
+	//ground waits for flakes
+	float GroundWait = 0.0f;
 	bool bVariety = true;
 	float AuroraBoostSetting = 1.0f;
 
@@ -226,10 +261,19 @@ public:
 
 	void SetSnowStrength(float Strength);
 
+	//current weather class
+	void SetWeather(const FString& WeatherClass);
+	//winter on ground and in air
+	void SetPresence(float Value) { Presence = Value; }
+	void SetFalling(float Value) { Falling = Value; }
+
 	void SetWeatherLook(float InWindScale, float InDriftScale);
 
 	//periodic check
 	void Refresh();
+
+	//flake cover maps
+	void SetCoverTextures(UTexture* RoofMap, UTexture* TerrainMap);
 
 	//return to default
 	void GiveBackGameValues();
@@ -259,14 +303,16 @@ private:
 
 	//hide or restore rain
 	void HideOrRestoreRain(bool bHide);
+	//pause game's ficsmas snowfall
+	void HideOrRestoreGameSnow(bool bHide);
 
 	UNiagaraComponent* EnsureEffect(UWorld& Owner, TWeakObjectPtr<UNiagaraComponent>& Slot, const TCHAR* SystemPath, const TCHAR* Label, bool bWanted, bool& bWarned);
 
 	//keep snowfall + snowdrift around player
 	void UpdateEffects(UWorld& Owner);
 
-	//move snowfall outside cover
-	void MeasureOpenBox(UWorld& Owner, FVector2D& OutShift, float& OutOpenShare) const;
+	//swap flake material
+	void SwapFlakes(bool bSwap);
 
 	//rain mute
 	void ApplyRainMute(bool bMute);
@@ -276,9 +322,11 @@ private:
 
 	TWeakObjectPtr<UWorld> World;
 	TWeakObjectPtr<UMaterialParameterCollection> Collection;
-	TWeakObjectPtr<UNiagaraComponent> SnowfallComponent;
+	//square of snowfall boxes
+	TArray<TWeakObjectPtr<UNiagaraComponent>> SnowfallComponents;
 	TWeakObjectPtr<UNiagaraComponent> DriftComponent;
 	TArray<TWeakObjectPtr<UNiagaraComponent>> HiddenRain;
+	TArray<TWeakObjectPtr<UNiagaraComponent>> HiddenSnow;
 
 	struct FMutedWeather
 	{
@@ -290,17 +338,34 @@ private:
 	bool bRainMuted = false;
 	TWeakObjectPtr<UObject> RainAudio;
 	bool bRainAudioSilenced = false;
+	//kept rain sounds
+	TStrongObjectPtr<UObject> RainStartSound;
+	FSoftObjectPtr RainSpotSounds[3];
 	bool bMenuRainMuted = false;
 	FDelegateHandle PostTickHandle;
 	FDelegateHandle TickStartHandle;
 
 	//snowfall shift
 	FWinterSettings Current;
+
+	//current weather is listed
+	bool bWeatherSnows = true;
+	float Presence = 1.0f;
+	float Falling = 1.0f;
+	//also while the ground melts
+	bool Falls() const { return Current.bSnowfall && (Falling > 0.0f || Presence > 0.0f); }
+	uint32 MutedList = 0;    //list used for the swap
 	float SnowStrength = 0.5f;
-	float CoverTarget = 1.0f;
-	float Cover = 1.0f;
-	FVector2D BoxShiftTarget = FVector2D::ZeroVector;
-	FVector2D BoxShift = FVector2D::ZeroVector;
+	//flake material swap
+	TStrongObjectPtr<UMaterialInstanceDynamic> Flakes;
+	TStrongObjectPtr<UMaterialInterface> GameFlakes;
+	TArray<TWeakObjectPtr<UNiagaraSpriteRendererProperties>> SwappedRenderers;
+	TWeakObjectPtr<UTexture> RoofTexture;
+	TWeakObjectPtr<UTexture> TerrainTexture;
+	bool bWarnedFlakes = false;
+	//the drift under a roof (0 = covered)
+	float DriftCoverTarget = 1.0f;
+	float DriftCover = 1.0f;
 	float WindScale = 1.0f;
 	float DriftScale = 1.0f;
 

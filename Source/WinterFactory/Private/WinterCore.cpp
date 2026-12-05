@@ -1,5 +1,8 @@
 #include "WinterCore.h"
+#include "Components/SceneCaptureComponent.h"
 #include "FGCharacterPlayer.h"
+#include "FGRainOcclusionActor.h"
+#include "FGSkySphere.h"
 #include "HAL/IConsoleManager.h"
 #include "Engine/Texture.h"
 #include "Engine/Texture2D.h"
@@ -25,6 +28,19 @@ void FWinterFactoryModule::ShutdownModule()
 }
 
 IMPLEMENT_MODULE(FWinterFactoryModule, WinterFactory)
+
+//camera features off
+void WinterSwitchOff(USceneCaptureComponent& Camera, TConstArrayView<const TCHAR*> Features)
+{
+	TArray<FEngineShowFlagsSetting> Settings;
+	for (const TCHAR* Feature : Features)
+	{
+		FEngineShowFlagsSetting& Setting = Settings.AddDefaulted_GetRef();
+		Setting.ShowFlagName = Feature;
+		Setting.Enabled = false;
+	}
+	Camera.SetShowFlagSettings(Settings);
+}
 
 //check logs
 namespace
@@ -122,6 +138,10 @@ FString WinterAssumptions::Check(int32& OutFailures, int32& OutWarnings)
 		}
 	}
 
+	//terrain
+	Need<UClass>(Report, WinterGame::LandscapeActorClass);
+	Need<UClass>(Report, WinterGame::LandscapeComponentClass);
+
 	//player sliding
 	if (!AFGCharacterPlayer::StaticClass()->FindFunctionByName(FName(WinterGame::PlayerSlidingFunction)))
 	{
@@ -138,6 +158,44 @@ FString WinterAssumptions::Check(int32& OutFailures, int32& OutWarnings)
 				Report.Warn(FString::Printf(TEXT("FGRainAudioSubsystem.%s"), Name), TEXT("mute rain function not found"));
 			}
 		}
+		TArray<const TCHAR*> Sounds = { WinterGame::RainStartSoundProperty, WinterGame::RainStopSoundProperty };
+		for (const TCHAR* Name : WinterGame::RainSpotSoundProperties)
+		{
+			Sounds.Add(Name);
+		}
+		for (const TCHAR* Name : Sounds)
+		{
+			if (!RainAudio || !RainAudio->FindPropertyByName(FName(Name)))
+			{
+				Report.Warn(FString::Printf(TEXT("FGRainAudioSubsystem.%s"), Name), TEXT("mute rain sound not found"));
+			}
+		}
+	}
+
+	//cover from the rain system
+	{
+		const UClass* Rain = FindObject<UClass>(nullptr, WinterGame::RainRenderingClass);
+		for (const TCHAR* Name : { WinterGame::RainIntensityFunction, WinterGame::SetRainIntensityFunction })
+		{
+			if (!Rain || !Rain->FindFunctionByName(FName(Name)))
+			{
+				Report.Fail(FString::Printf(TEXT("FGRainRenderingSubsystem.%s"), Name), TEXT("buildings will not keep the snow off"));
+			}
+		}
+		if (!AFGSkySphere::StaticClass()->FindPropertyByName(FName(WinterGame::RainCaptureProperty)))
+		{
+			Report.Fail(FString::Printf(TEXT("FGSkySphere.%s"), WinterGame::RainCaptureProperty), TEXT("building map not found"));
+		}
+		if (!AFGStaticWorldRainOcclusionManager::StaticClass()->FindFunctionByName(FName(WinterGame::TerrainLookupFunction)))
+		{
+			Report.Warn(FString::Printf(TEXT("FGStaticWorldRainOcclusionManager.%s"), WinterGame::TerrainLookupFunction), TEXT("terrain cover not found"));
+		}
+		if (URainOcclusionWorldSubsystem::StaticClass()->GetPropertiesSize() != sizeof(URainOcclusionWorldSubsystem)
+			|| !URainOcclusionWorldSubsystem::StaticClass()->FindPropertyByName(FName(WinterGame::RainShapeAnchorProperty)))
+		{
+			Report.Warn(TEXT("URainOcclusionWorldSubsystem"), TEXT("buildings keep the snow off within 100 m only"));
+		}
+		Need<UMaterialInterface>(Report, WinterGame::SnowflakeMaterial);
 	}
 
 	//console
@@ -158,7 +216,7 @@ FString WinterAssumptions::Check(int32& OutFailures, int32& OutWarnings)
 	}
 
 	//custom assets
-	for (const TCHAR* Path : { WinterGame::ModCollection, WinterGame::ModFogMaterial, WinterGame::ModAccumulateMaterial, WinterGame::ModPatternDiffMaterial, WinterGame::ModImprintStampMaterial, WinterGame::ModImprintFarMaterial, WinterGame::ModImprintCopyMaterial })
+	for (const TCHAR* Path : { WinterGame::ModCollection, WinterGame::ModFogMaterial, WinterGame::ModSnowflakeMaterial, WinterGame::ModPatternDiffMaterial, WinterGame::ModImprintStampMaterial, WinterGame::ModImprintFarMaterial, WinterGame::ModImprintCopyMaterial })
 	{
 		Need<UObject>(Report, Path);
 	}

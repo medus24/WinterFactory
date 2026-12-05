@@ -26,8 +26,8 @@ namespace
 		{ TEXT("SnowTexture"), 0.0f, 2.0f },
 		{ TEXT("FootprintSeconds"), 10.0f, 300.0f },
 		{ TEXT("SnowAmount"), 0.0f, 20.0f },
+		{ TEXT("SnowfallRange"), 5.0f, 35.0f },
 		{ TEXT("DriftAmount"), 0.0f, 10.0f },
-		{ TEXT("WeatherSpeed"), 1.0f, 10.0f },
 		{ TEXT("WindBoost"), 0.0f, 5.0f },
 		{ TEXT("AuroraBoost"), 1.0f, 10.0f },
 		{ TEXT("FogBrightness"), 0.0f, 4.0f },
@@ -50,12 +50,6 @@ namespace
 		return nullptr;
 	}
 
-	float ClampToLimit(const FString& Key, const float Number)
-	{
-		const FLimit* Limit = FindLimit(Key);
-		return Limit ? FMath::Clamp(Number, Limit->Min, Limit->Max) : Number;
-	}
-
 	//remove key
 	FString KeyOf(const FProperty* Property)
 	{
@@ -68,7 +62,7 @@ namespace
 	}
 
 	//setting by name
-	FProperty* FindSetting(const FString& Key)
+	const FProperty* FindSetting(const FString& Key)
 	{
 		for (TFieldIterator<FProperty> It(FWinterSettings::StaticStruct()); It; ++It)
 		{
@@ -118,6 +112,32 @@ namespace
 	}
 
 
+	//page value, setting, range
+	struct FField
+	{
+		const FProperty* Page;
+		const FProperty* Setting;
+		const FLimit* Limit;
+	};
+
+	//matched once
+	const TArray<FField>& Fields()
+	{
+		static const TArray<FField> Table = []
+		{
+			TArray<FField> Found;
+			for (TFieldIterator<FProperty> It(FWinterFactory_ConfigurationStruct::StaticStruct()); It; ++It)
+			{
+				if (const FProperty* Setting = FindSetting(It->GetName()))
+				{
+					Found.Add({ *It, Setting, FindLimit(KeyOf(Setting)) });
+				}
+			}
+			return Found;
+		}();
+		return Table;
+	}
+
 	//settings page -> settings
 	void ApplyConfigPage(const UWorld* World, FWinterSettings& Settings)
 	{
@@ -129,30 +149,26 @@ namespace
 		}
 
 		//defaults first, page overwrites
-		UScriptStruct* PageStruct = FWinterFactory_ConfigurationStruct::StaticStruct();
 		FWinterFactory_ConfigurationStruct Config;
-		for (TFieldIterator<FProperty> It(PageStruct); It; ++It)
+		for (const FField& Field : Fields())
 		{
 			double Number = 0.0;
-			if (const FProperty* Setting = FindSetting(It->GetName()))
+			if (GetNumber(Field.Setting, &Settings, Number))
 			{
-				if (GetNumber(Setting, &Settings, Number))
-				{
-					SetNumber(*It, &Config, Number);
-				}
+				SetNumber(Field.Page, &Config, Number);
 			}
 		}
 
-		ConfigManager->FillConfigurationStruct(WinterConfigId, FDynamicStructInfo{PageStruct, &Config});
+		ConfigManager->FillConfigurationStruct(WinterConfigId, FDynamicStructInfo{FWinterFactory_ConfigurationStruct::StaticStruct(), &Config});
 
 		//copy back, clamped
-		for (TFieldIterator<FProperty> It(PageStruct); It; ++It)
+		for (const FField& Field : Fields())
 		{
 			double Number = 0.0;
-			FProperty* Setting = FindSetting(It->GetName());
-			if (Setting && GetNumber(*It, &Config, Number))
+			if (GetNumber(Field.Page, &Config, Number))
 			{
-				SetNumber(Setting, &Settings, ClampToLimit(KeyOf(Setting), static_cast<float>(Number)));
+				const float Value = static_cast<float>(Number);
+				SetNumber(Field.Setting, &Settings, Field.Limit ? FMath::Clamp(Value, Field.Limit->Min, Field.Limit->Max) : Value);
 			}
 		}
 	}

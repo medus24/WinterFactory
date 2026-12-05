@@ -1,6 +1,7 @@
 #include "WinterConfigPage.h"
 #include "Blueprint/WidgetBlueprintLibrary.h"
 #include "Blueprint/WidgetTree.h"
+#include "Components/Border.h"
 #include "Components/Button.h"
 #include "Components/ButtonSlot.h"
 #include "Components/HorizontalBox.h"
@@ -30,6 +31,9 @@ namespace
 	//enable
 	const TCHAR* const EnabledKey = TEXT("Enabled");
 
+	//switch for the whole list
+	const TCHAR* const AllWeathersKey = TEXT("SnowWeathers");
+
 	constexpr float UpdateInterval = 0.1f;
 	constexpr float FindInterval = 0.5f;
 	constexpr int32 MaxSearches = 8;
@@ -48,10 +52,17 @@ namespace
 	{
 		EKind Kind;
 		const TCHAR* Key;
+		int32 List = -1;          //the list the row is in
+		int32 Opens = -1;         //list under the row
 	};
 
 	constexpr FItem RowItem(const TCHAR* Setting) { return { EKind::Row, Setting }; }
 	constexpr FItem HeaderItem(const TCHAR* Title) { return { EKind::Header, Title }; }
+	constexpr FItem OpenerItem(const TCHAR* Setting, int32 List) { return { EKind::Row, Setting, -1, List }; }
+	constexpr FItem FoldedItem(const TCHAR* Setting, int32 List) { return { EKind::Row, Setting, List }; }
+	//closed, open arrow
+	const TCHAR* const ClosedMark = TEXT("  [+]");
+	const TCHAR* const OpenMark = TEXT("  [-]");
 
 	//windget layout
 	const FItem Layout[] = {
@@ -73,26 +84,46 @@ namespace
 		RowItem(TEXT("OtherSnow")),
 		RowItem(TEXT("SnowTexture")),
 		RowItem(TEXT("RealSnowTexture")),
-		RowItem(TEXT("FlatSnow")),
-		RowItem(TEXT("SkyHide")),
-		RowItem(TEXT("SkyGrain")),
-		RowItem(TEXT("SkyHigh")),
+		OpenerItem(TEXT("FlatSnow"), 0),
+		FoldedItem(TEXT("FlatTerrain"), 0),
+		FoldedItem(TEXT("FlatCliffs"), 0),
+		FoldedItem(TEXT("FlatRocks"), 0),
+		FoldedItem(TEXT("FlatTrees"), 0),
+		FoldedItem(TEXT("FlatBushes"), 0),
+		FoldedItem(TEXT("FlatGrass"), 0),
+		FoldedItem(TEXT("FlatPlants"), 0),
+		FoldedItem(TEXT("FlatResourceNodes"), 0),
+		FoldedItem(TEXT("FlatOther"), 0),
+		RowItem(TEXT("SkyHide")),           //snow cover
 		RowItem(TEXT("SkyHistoryRange")),
+		RowItem(TEXT("SkyHigh")),
 		RowItem(TEXT("SkyPatch")),
+		RowItem(TEXT("SkyGrain")),
 		RowItem(TEXT("WarmMachines")),
 		RowItem(TEXT("PatternsClear")),
 
 		HeaderItem(TEXT("Snowfall")),
 		RowItem(TEXT("Snowfall")),
 		RowItem(TEXT("SnowAmount")),
+		RowItem(TEXT("SnowfallRange")),
 		RowItem(TEXT("SnowDrift")),
 		RowItem(TEXT("DriftAmount")),
 		RowItem(TEXT("SnowfallCover")),
 		RowItem(TEXT("MuteRain")),
 
 		HeaderItem(TEXT("Weather")),
+		OpenerItem(TEXT("SnowWeathers"), 1),
+		FoldedItem(TEXT("SnowInClear"), 1),
+		FoldedItem(TEXT("SnowInDefault"), 1),
+		FoldedItem(TEXT("SnowInOvercast"), 1),
+		FoldedItem(TEXT("SnowInWindy"), 1),
+		FoldedItem(TEXT("SnowInLightRain"), 1),
+		FoldedItem(TEXT("SnowInMediumRain"), 1),
+		FoldedItem(TEXT("SnowInHeavyRain"), 1),
+		FoldedItem(TEXT("SnowInThunderstorm"), 1),
+		FoldedItem(TEXT("SnowInRainbow"), 1),
+		FoldedItem(TEXT("SnowInAurora"), 1),
 		RowItem(TEXT("WeatherVariety")),
-		RowItem(TEXT("WeatherSpeed")),
 		RowItem(TEXT("StrongerWind")),
 		RowItem(TEXT("WindBoost")),
 		RowItem(TEXT("AuroraBoost")),
@@ -113,6 +144,7 @@ namespace
 
 	const FDependency Dependencies[] = {
 		{ TEXT("SnowAmount"),       TEXT("Snowfall") },
+		{ TEXT("SnowfallRange"),    TEXT("Snowfall") },
 		{ TEXT("SnowDrift"),        TEXT("Snowfall") },
 		{ TEXT("DriftAmount"),      TEXT("Snowfall") },
 		{ TEXT("DriftAmount"),      TEXT("SnowDrift") },
@@ -126,6 +158,15 @@ namespace
 		{ TEXT("SkyGrain"),         TEXT("SkyHide") },
 		{ TEXT("SkyHigh"),          TEXT("SkyHide") },
 		{ TEXT("FootprintSeconds"), TEXT("Footprints") },
+		{ TEXT("FlatTerrain"),       TEXT("FlatSnow") },
+		{ TEXT("FlatCliffs"),        TEXT("FlatSnow") },
+		{ TEXT("FlatRocks"),         TEXT("FlatSnow") },
+		{ TEXT("FlatTrees"),         TEXT("FlatSnow") },
+		{ TEXT("FlatBushes"),        TEXT("FlatSnow") },
+		{ TEXT("FlatGrass"),         TEXT("FlatSnow") },
+		{ TEXT("FlatPlants"),        TEXT("FlatSnow") },
+		{ TEXT("FlatResourceNodes"), TEXT("FlatSnow") },
+		{ TEXT("FlatOther"),         TEXT("FlatSnow") },
 	};
 
 	using FProperties = TMap<FString, TObjectPtr<UConfigProperty>>;
@@ -194,8 +235,101 @@ namespace
 		return Depth;
 	}
 
-	//header color
-	FLinearColor HeaderColor() { return FLinearColor::FromSRGBColor(FColor(255, 145, 50)); }
+	//invisible button over the row
+	UButton* MakeRowButton(UObject* Outer, UWidget* Row)
+	{
+		UButton* Button = NewObject<UButton>(Outer);
+		FSlateBrush Nothing;
+		Nothing.DrawAs = ESlateBrushDrawType::NoDrawType;
+		FButtonStyle Style = Button->GetStyle();
+		Style.SetNormal(Nothing).SetHovered(Nothing).SetPressed(Nothing).SetNormalPadding(FMargin(0.0f)).SetPressedPadding(FMargin(0.0f));
+		Button->SetStyle(Style);
+		Button->SetCursor(EMouseCursor::Hand);
+		if (UButtonSlot* Content = Cast<UButtonSlot>(Button->AddChild(Row)))
+		{
+			Content->SetPadding(FMargin(0.0f));
+			Content->SetHorizontalAlignment(HAlign_Fill);
+			Content->SetVerticalAlignment(VAlign_Fill);
+		}
+		return Button;
+	}
+
+	//accent colour
+	FLinearColor AccentColor() { return FLinearColor::FromSRGBColor(FColor(116, 200, 254)); }
+
+	//orange -> accent
+	bool Recolour(FLinearColor& Colour)
+	{
+		const FLinearColor Hsv = Colour.LinearRGBToHSV();     //hue in degrees, saturation, value
+		if (Hsv.R < 5.0f || Hsv.R > 40.0f || Hsv.G < 0.6f || Hsv.B < 0.1f)
+		{
+			return false;
+		}
+		const FLinearColor Accent = AccentColor();
+		Colour = FLinearColor(Accent.R * Hsv.B, Accent.G * Hsv.B, Accent.B * Hsv.B, Colour.A);
+		return true;
+	}
+
+	//also inside row widgets
+	void RecolourTree(UWidget* Widget)
+	{
+		if (!Widget)
+		{
+			return;
+		}
+		if (const UUserWidget* Own = Cast<UUserWidget>(Widget))
+		{
+			RecolourTree(Own->WidgetTree ? Own->WidgetTree->RootWidget : nullptr);
+			return;
+		}
+		if (UImage* Image = Cast<UImage>(Widget))
+		{
+			FSlateBrush Brush = Image->GetBrush();
+			FLinearColor Tint = Brush.TintColor.GetSpecifiedColor();
+			if (Brush.TintColor.IsColorSpecified() && Recolour(Tint))
+			{
+				Brush.TintColor = FSlateColor(Tint);
+				Image->SetBrush(Brush);
+			}
+			FLinearColor Colour = Image->GetColorAndOpacity();
+			if (Recolour(Colour))
+			{
+				Image->SetColorAndOpacity(Colour);
+			}
+		}
+		else if (UTextBlock* Text = Cast<UTextBlock>(Widget))
+		{
+			const FSlateColor Now = Text->GetColorAndOpacity();
+			FLinearColor Colour = Now.GetSpecifiedColor();
+			if (Now.IsColorSpecified() && Recolour(Colour))
+			{
+				Text->SetColorAndOpacity(FSlateColor(Colour));
+			}
+		}
+		else if (UBorder* Border = Cast<UBorder>(Widget))
+		{
+			FLinearColor Colour = Border->GetBrushColor();
+			if (Recolour(Colour))
+			{
+				Border->SetBrushColor(Colour);
+			}
+		}
+		else if (UButton* Button = Cast<UButton>(Widget))
+		{
+			FLinearColor Colour = Button->GetBackgroundColor();
+			if (Recolour(Colour))
+			{
+				Button->SetBackgroundColor(Colour);
+			}
+		}
+		if (const UPanelWidget* Panel = Cast<UPanelWidget>(Widget))
+		{
+			for (int32 Index = 0; Index < Panel->GetChildrenCount(); ++Index)
+			{
+				RecolourTree(Panel->GetChildAt(Index));
+			}
+		}
+	}
 
 	//header
 	UWidget* MakeHeader(UObject* Outer, const FString& TitleText, const UTextBlock* ReferenceLabel)
@@ -213,7 +347,7 @@ namespace
 			Font.Size = FMath::RoundToInt(static_cast<float>(Font.Size) * 1.3f);
 			Title->SetFont(Font);
 		}
-		Title->SetColorAndOpacity(FSlateColor(HeaderColor()));
+		Title->SetColorAndOpacity(FSlateColor(AccentColor()));
 		if (UVerticalBoxSlot* TitleSlot = Root->AddChildToVerticalBox(Title))
 		{
 			TitleSlot->SetPadding(FMargin(6.0f, 0.0f, 0.0f, 0.0f));
@@ -222,7 +356,7 @@ namespace
 		USizeBox* Rule = NewObject<USizeBox>(Outer);
 		Rule->SetHeightOverride(2.0f);
 		UImage* Bar = NewObject<UImage>(Outer);
-		FLinearColor BarColor = HeaderColor();
+		FLinearColor BarColor = AccentColor();
 		BarColor.A = 0.55f;
 		Bar->SetColorAndOpacity(BarColor);
 		Rule->AddChild(Bar);
@@ -238,7 +372,7 @@ namespace
 	UButton* MakeButton(UObject* Outer, const TCHAR* Label, const UTextBlock* ReferenceLabel, UTextBlock*& OutText)
 	{
 		UButton* Button = NewObject<UButton>(Outer);
-		Button->SetBackgroundColor(FLinearColor(0.85f, 0.38f, 0.06f));
+		Button->SetBackgroundColor(AccentColor());
 		OutText = NewObject<UTextBlock>(Outer);
 		OutText->SetText(FText::FromString(Label));
 		if (ReferenceLabel)
@@ -265,6 +399,12 @@ void UWinterConfigVisibility::NativeConstruct()
 	Decorations.Reset();
 	ResetAskedAt = -100.0;
 	bArranged = false;
+	for (bool& bOpen : bListOpen)
+	{
+		bOpen = false;
+	}
+	FoldedKeys.Reset();
+	LastAllWeathers.Reset();
 	Searches = 0;
 	SecondsSinceFind = FindInterval;
 
@@ -335,7 +475,10 @@ bool UWinterConfigVisibility::Update(const float DeltaTime)
 		{
 			continue;
 		}
-		const bool bShow = Pair.Key == EnabledKey || bEnabled;
+		RecolourTree(Widget);
+
+		const int32* List = FoldedKeys.Find(Pair.Key);
+		const bool bShow = (Pair.Key == EnabledKey || bEnabled) && (!List || bListOpen[*List]);
 		const ESlateVisibility Wanted = bShow ? Pair.Value.Shown : ESlateVisibility::Collapsed;
 		if (Widget->GetVisibility() != Wanted)
 		{
@@ -361,6 +504,23 @@ bool UWinterConfigVisibility::Update(const float DeltaTime)
 	}
 
 	RefreshResetButton();
+	FollowAllSwitch(Properties);
+
+	//open/closed arrows
+	for (int32 Index = 0; Index < Lists; ++Index)
+	{
+		if (UTextBlock* Label = ListName[Index].Get())
+		{
+			FString Name = Label->GetText().ToString();
+			Name.RemoveFromEnd(ClosedMark);
+			Name.RemoveFromEnd(OpenMark);
+			const FString Wanted = Name + (bListOpen[Index] ? OpenMark : ClosedMark);
+			if (!Label->GetText().ToString().Equals(Wanted))
+			{
+				Label->SetText(FText::FromString(Wanted));
+			}
+		}
+	}
 
 	return true;
 }
@@ -492,6 +652,7 @@ void UWinterConfigVisibility::Arrange()
 	TMap<const UWidget*, int32> Indents;
 	TSet<const UWidget*> Used;
 	Decorations.Reset();
+	FoldedKeys.Reset();
 	for (const FItem& Item : Layout)
 	{
 		switch (Item.Kind)
@@ -522,13 +683,41 @@ void UWinterConfigVisibility::Arrange()
 						SlotFrom.Add(Wrap, Widget);
 						Placed = Wrap;
 					}
-					const int32 Level = IndentOf(Item.Key);
+					//indent list rows
+					const int32 Level = FMath::Max(IndentOf(Item.Key), Item.List >= 0 ? 1 : 0);
 					if (Level > 0)
 					{
 						Indents.Add(Placed, Level);
 					}
+					//click rolls the list down
+					bool bAny = false;
+					for (const FItem& Other : Layout)
+					{
+						bAny |= Item.Opens >= 0 && Other.List == Item.Opens && Rows.Contains(Other.Key);
+					}
+					if (bAny)
+					{
+						UButton* Body = MakeRowButton(Outer, Widget);
+						if (Item.Opens == 0)
+						{
+							Body->OnClicked.AddDynamic(this, &UWinterConfigVisibility::HandleFlatListClicked);
+						}
+						else
+						{
+							Body->OnClicked.AddDynamic(this, &UWinterConfigVisibility::HandleWeatherListClicked);
+						}
+						ListName[Item.Opens] = Widget->WidgetTree ? Cast<UTextBlock>(Widget->WidgetTree->FindWidget(TEXT("NameText"))) : nullptr;
+						SlotFrom.Add(Body, Widget);
+						//hidden while mod is off
+						Decorations.Add(Body);
+						Placed = Body;
+					}
 					Desired.Add(Placed);
 					Used.Add(Widget);
+					if (Item.List >= 0)
+					{
+						FoldedKeys.Add(Item.Key, Item.List);
+					}
 				}
 			}
 			break;
@@ -586,6 +775,17 @@ void UWinterConfigVisibility::RefreshResetButton()
 	}
 }
 
+//the lists, open or closed
+void UWinterConfigVisibility::HandleFlatListClicked()
+{
+	bListOpen[0] = !bListOpen[0];
+}
+
+void UWinterConfigVisibility::HandleWeatherListClicked()
+{
+	bListOpen[1] = !bListOpen[1];
+}
+
 //reset everything to default
 void UWinterConfigVisibility::HandleResetClicked()
 {
@@ -612,7 +812,12 @@ void UWinterConfigVisibility::HandleResetClicked()
 		}
 	}
 
-	//update shown values
+	RefreshShownValues();
+}
+
+//update shown values
+void UWinterConfigVisibility::RefreshShownValues()
+{
 	TArray<UUserWidget*> All;
 	UWidgetBlueprintLibrary::GetAllWidgetsOfClass(this, All, UUserWidget::StaticClass(), /*TopLevelOnly*/ false);
 	for (UUserWidget* Candidate : All)
@@ -623,4 +828,36 @@ void UWinterConfigVisibility::HandleResetClicked()
 			Candidate->ProcessEvent(UpdateValue, nullptr);
 		}
 	}
+}
+
+//switch all weathers
+void UWinterConfigVisibility::FollowAllSwitch(const TMap<FString, TObjectPtr<UConfigProperty>>& Properties)
+{
+	const TObjectPtr<UConfigProperty>* Found = Properties.Find(AllWeathersKey);
+	const UConfigPropertyBool* Switch = Found ? Cast<UConfigPropertyBool>(Found->Get()) : nullptr;
+	if (!Switch)
+	{
+		return;
+	}
+	const bool bOn = Switch->Value;
+	//only on a flip
+	const bool bFlipped = LastAllWeathers.IsSet() && LastAllWeathers.GetValue() != bOn;
+	LastAllWeathers = bOn;
+	if (!bFlipped)
+	{
+		return;
+	}
+
+	for (const FItem& Item : Layout)
+	{
+		const TObjectPtr<UConfigProperty>* Row = (Item.Kind == EKind::Row && Item.List == 1) ? Properties.Find(Item.Key) : nullptr;
+		UConfigPropertyBool* Property = Row ? Cast<UConfigPropertyBool>(Row->Get()) : nullptr;
+		if (Property && Property->Value != bOn)
+		{
+			Property->Value = bOn;
+			Property->MarkDirty();
+			Property->OnPropertyValueChanged.Broadcast();
+		}
+	}
+	RefreshShownValues();
 }
