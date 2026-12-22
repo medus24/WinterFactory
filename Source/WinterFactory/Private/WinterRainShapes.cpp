@@ -18,9 +18,13 @@ static_assert(sizeof(URainOcclusionWorldSubsystem) == 0x420, "URainOcclusionWorl
 namespace
 {
 	//square size
-	constexpr float GroupSize = 10000.0f;
-	//time budget per frame
-	constexpr double LookBudget = 0.001;
+	constexpr float ShapeGroupSize = 10000.0f;
+	//no further square after this long: about one a frame
+	constexpr double LookBudget = 0.0003;
+	//a node this near a square's middle is searched: half a square + spare for shapes standing past their node
+	constexpr double LookRoom = 0.5 * ShapeGroupSize + 1500.0;
+	//shapes fetched from memory this many before they are read
+	constexpr int32 FetchAhead = 16;
 	//recheck radius
 	constexpr double NearReach = 5000.0;
 	//slow recheck
@@ -73,8 +77,8 @@ void FWinterRainShapes::Begin(UWorld& Owner, const FVector2D& Around, const doub
 	}
 	const auto Off = [&Around](const FIntPoint& Place)
 	{
-		const FVector2D To = FVector2D(Place.X + 0.5, Place.Y + 0.5) * GroupSize - Around;
-		return FMath::Max(FMath::Abs(To.X), FMath::Abs(To.Y)) - 0.5 * GroupSize;
+		const FVector2D To = FVector2D(Place.X + 0.5, Place.Y + 0.5) * ShapeGroupSize - Around;
+		return FMath::Max(FMath::Abs(To.X), FMath::Abs(To.Y)) - 0.5 * ShapeGroupSize;
 	};
 	for (auto It = Groups.CreateIterator(); It; ++It)
 	{
@@ -119,8 +123,8 @@ void FWinterRainShapes::Begin(UWorld& Owner, const FVector2D& Around, const doub
 
 	Waiting.Reset();
 	Searching.Reset();
-	const FIntPoint Middle(FMath::FloorToInt32(Around.X / GroupSize), FMath::FloorToInt32(Around.Y / GroupSize));
-	const int32 Squares = FMath::CeilToInt32(Reach / GroupSize) + 1;
+	const FIntPoint Middle(FMath::FloorToInt32(Around.X / ShapeGroupSize), FMath::FloorToInt32(Around.Y / ShapeGroupSize));
+	const int32 Squares = FMath::CeilToInt32(Reach / ShapeGroupSize) + 1;
 	for (int32 Y = -Squares; Y <= Squares; ++Y)
 	{
 		for (int32 X = -Squares; X <= Squares; ++X)
@@ -144,15 +148,28 @@ void FWinterRainShapes::Begin(UWorld& Owner, const FVector2D& Around, const doub
 	}
 	Waiting.Sort([&Around](const FIntPoint& A, const FIntPoint& B)
 	{
-		return FVector2D::DistSquared(FVector2D(A.X + 0.5, A.Y + 0.5) * GroupSize, Around) > FVector2D::DistSquared(FVector2D(B.X + 0.5, B.Y + 0.5) * GroupSize, Around);
+		return FVector2D::DistSquared(FVector2D(A.X + 0.5, A.Y + 0.5) * ShapeGroupSize, Around) > FVector2D::DistSquared(FVector2D(B.X + 0.5, B.Y + 0.5) * ShapeGroupSize, Around);
 	});
 }
 
-bool FWinterRainShapes::Step(UWorld& Owner)
+bool FWinterRainShapes::Step(UWorld& Owner, const bool bAtOnce)
 {
-	if (Waiting.IsEmpty() && !bChanged)
+	if (Waiting.IsEmpty() && Uploads.IsEmpty() && !bChanged)
 	{
 		return false;
+	}
+	//a few copies a frame
+	while (!Uploads.IsEmpty() && (bAtOnce || WinterAskFrame(EWinterWork::Shapes, WinterShare::ShapeCopy)))
+	{
+		if (Fill(Owner, Uploads[0]))
+		{
+			bChanged = true;
+			if (!bAtOnce)
+			{
+				WinterUseFrame(WinterShare::ShapeCopy);
+			}
+		}
+		Uploads.RemoveAt(0);
 	}
 	const FOcclusionShapeDataOctree* List = Waiting.IsEmpty() ? nullptr : FindList(Owner);
 	if (!List)
@@ -160,7 +177,15 @@ bool FWinterRainShapes::Step(UWorld& Owner)
 		Waiting.Reset();
 	}
 	const double Begun = FPlatformTime::Seconds();
-	while (!Waiting.IsEmpty() && FPlatformTime::Seconds() - Begun < LookBudget)
+
+	//report time spent on the way out
+	struct FSpentGuard
+	{
+		double Start;
+		~FSpentGuard() { WinterSpentTime(FPlatformTime::Seconds() - Start); }
+	} SpentGuard{ Begun };
+
+	while (!Waiting.IsEmpty() && (bAtOnce || FPlatformTime::Seconds() - Begun < LookBudget))
 	{
 		const FIntPoint Place = Waiting.Pop(EAllowShrinking::No);
 		//change found
@@ -171,14 +196,14 @@ bool FWinterRainShapes::Step(UWorld& Owner)
 		bChanged |= LookAt(Owner, *List, Place);
 	}
 
-	if (!Waiting.IsEmpty())
-	{
-		return false;
-	}
 	//what was not found lies out of reach
-	if (List)
+	if (List && Waiting.IsEmpty())
 	{
 		Missing = 0;
+	}
+	if (!Waiting.IsEmpty() || !Uploads.IsEmpty())
+	{
+		return false;
 	}
 	const bool bDone = bChanged;
 	bChanged = false;
@@ -195,16 +220,10 @@ bool FWinterRainShapes::LookAt(UWorld& Owner, const FOcclusionShapeDataOctree& L
 	};
 	TMap<UInstancedStaticMeshComponent*, FFound> Found;
 	int32 Here = 0;
-	const FVector2D Middle = FVector2D(Place.X + 0.5, Place.Y + 0.5) * GroupSize;
-	//only nodes near the square
-	List.FindElementsWithPredicate([&Middle](const auto Parent, auto, const FBoxCenterAndExtent& Node)
+	const FVector2D Middle = FVector2D(Place.X + 0.5, Place.Y + 0.5) * ShapeGroupSize;
+	const auto Take = [&Found, &Here, &Place](const FRainOcclusionShapeData* Shape)
 	{
-		return Parent == static_cast<decltype(Parent)>(INDEX_NONE)
-			|| (FMath::Abs(Node.Center.X - Middle.X) <= Node.Extent.X + GroupSize && FMath::Abs(Node.Center.Y - Middle.Y) <= Node.Extent.Y + GroupSize);
-	},
-	[&Found, &Here, &Place](auto, const FRainOcclusionShapeData* Shape)
-	{
-		if (!Shape || FMath::FloorToInt32(Shape->Location.X / GroupSize) != Place.X || FMath::FloorToInt32(Shape->Location.Y / GroupSize) != Place.Y)
+		if (!Shape || FMath::FloorToInt32(Shape->Location.X / ShapeGroupSize) != Place.X || FMath::FloorToInt32(Shape->Location.Y / ShapeGroupSize) != Place.Y)
 		{
 			return;
 		}
@@ -216,7 +235,28 @@ bool FWinterRainShapes::LookAt(UWorld& Owner, const FOcclusionShapeDataOctree& L
 			//place, size, turn
 			Group.Sum += FCrc::MemCrc32(&Shape->Location, 2 * sizeof(FVector3f) + sizeof(FRotator3f));
 		}
+	};
+	//the shapes lie scattered in memory: each is fetched while the ones before it are read
+	const FRainOcclusionShapeData* Ahead[FetchAhead] = {};
+	int32 Next = 0;
+	//only nodes at the square
+	List.FindElementsWithPredicate([&Middle](const auto Parent, auto, const FBoxCenterAndExtent& Node)
+	{
+		return Parent == static_cast<decltype(Parent)>(INDEX_NONE)
+			|| (FMath::Abs(Node.Center.X - Middle.X) <= Node.Extent.X + LookRoom && FMath::Abs(Node.Center.Y - Middle.Y) <= Node.Extent.Y + LookRoom);
+	},
+	[&Take, &Ahead, &Next](auto, const FRainOcclusionShapeData* Shape)
+	{
+		FPlatformMisc::Prefetch(Shape);
+		Take(Ahead[Next]);
+		Ahead[Next] = Shape;
+		Next = (Next + 1) % FetchAhead;
 	});
+	//the last ones
+	for (int32 Index = 0; Index < FetchAhead; ++Index)
+	{
+		Take(Ahead[(Next + Index) % FetchAhead]);
+	}
 
 	//account for the change
 	if (const int32* Before = Seen.Find(Place))
@@ -248,39 +288,55 @@ bool FWinterRainShapes::LookAt(UWorld& Owner, const FOcclusionShapeDataOctree& L
 		{
 			continue;
 		}
-		if (!Copy)
-		{
-			Copy = MakeCopy(Owner, *Pair.Key, Place);
-			if (!Copy)
-			{
-				continue;
-			}
-			Group.Copy = Copy;
-		}
 
-		TArray<FTransform> Places;
-		Places.Reserve(Shapes.Num());
+		//the game's list can change before the copy is filled
+		FUpload& Upload = Uploads.AddDefaulted_GetRef();
+		Upload.Source = Pair.Key;
+		Upload.Place = Place;
+		Upload.Sum = Pair.Value.Sum;
+		Upload.Places.Reserve(Shapes.Num());
 		for (const FRainOcclusionShapeData* Shape : Shapes)
 		{
-			Places.Emplace(FQuat(Shape->Rotation.Quaternion()), FVector(Shape->Location), FVector(Shape->Scale));
+			Upload.Places.Emplace(FQuat(Shape->Rotation.Quaternion()), FVector(Shape->Location), FVector(Shape->Scale));
 		}
-		Copy->ClearInstances();
-		Copy->AddInstances(Places, /*bShouldReturnIndices*/ false, /*bWorldSpace*/ true);
-		if (Copy->NumCustomDataFloats > 0)
-		{
-			//material offset
-			for (int32 Index = 0; Index < Shapes.Num(); ++Index)
-			{
-				Copy->SetCustomDataValue(Index, 0, Shapes[Index]->Scale.Z, false);
-			}
-		}
-		Copy->MarkRenderStateDirty();
-
-		Group.Count = Shapes.Num();
-		Group.Sum = Pair.Value.Sum;
-		bAny = true;
 	}
 	return bAny;
+}
+
+bool FWinterRainShapes::Fill(UWorld& Owner, const FUpload& Upload)
+{
+	UInstancedStaticMeshComponent* Source = Upload.Source.Get();
+	FGroup* Group = Source ? Groups.Find(FGroupKey(Source, Upload.Place)) : nullptr;
+	if (!Group)
+	{
+		return false;
+	}
+	UInstancedStaticMeshComponent* Copy = Group->Copy.Get();
+	if (!Copy)
+	{
+		Copy = MakeCopy(Owner, *Source, Upload.Place);
+		if (!Copy)
+		{
+			return false;
+		}
+		Group->Copy = Copy;
+	}
+
+	Copy->ClearInstances();
+	Copy->AddInstances(Upload.Places, /*bShouldReturnIndices*/ false, /*bWorldSpace*/ true);
+	if (Copy->NumCustomDataFloats > 0)
+	{
+		//material offset
+		for (int32 Index = 0; Index < Upload.Places.Num(); ++Index)
+		{
+			Copy->SetCustomDataValue(Index, 0, static_cast<float>(Upload.Places[Index].GetScale3D().Z), false);
+		}
+	}
+	Copy->MarkRenderStateDirty();
+
+	Group->Count = Upload.Places.Num();
+	Group->Sum = Upload.Sum;
+	return true;
 }
 
 //capture only
@@ -323,7 +379,7 @@ UInstancedStaticMeshComponent* FWinterRainShapes::MakeCopy(UWorld& Owner, const 
 	Copy->bVisibleInRealTimeSkyCaptures = false;
 	Copy->bReceivesDecals = false;
 	Copy->SetupAttachment(Actor->GetRootComponent());
-	Copy->SetRelativeLocation(FVector((Place.X + 0.5) * GroupSize, (Place.Y + 0.5) * GroupSize, 0.0));
+	Copy->SetRelativeLocation(FVector((Place.X + 0.5) * ShapeGroupSize, (Place.Y + 0.5) * ShapeGroupSize, 0.0));
 	Copy->RegisterComponent();
 	return Copy;
 }
@@ -348,6 +404,7 @@ void FWinterRainShapes::Stop()
 	}
 	Holder.Reset();
 	Groups.Reset();
+	Uploads.Reset();
 	Waiting.Reset();
 	Searching.Reset();
 	Seen.Reset();

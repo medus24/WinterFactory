@@ -2,6 +2,7 @@
 
 #include "WinterCore.h"
 #include "Engine/TextureRenderTarget2D.h"
+#include "FXRenderingUtils.h"
 #include "RenderGraphBuilder.h"
 #include "RenderGraphUtils.h"
 #include "RenderingThread.h"
@@ -30,8 +31,8 @@ public:
 	virtual void PostRenderBasePassDeferred_RenderThread(FRDGBuilder& GraphBuilder, FSceneView& InView, const FRenderTargetBindingSlots& RenderTargets,
 		TRDGUniformBufferRef<FSceneTextureUniformParameters> SceneTextures) override
 	{
-		//only views with decals
-		if (!InView.Family || !InView.Family->EngineShowFlags.Decals)
+		//only main views with decals (skip scene/reflection/planar captures)
+		if (!InView.Family || !InView.Family->EngineShowFlags.Decals || InView.bIsSceneCapture || InView.bIsReflectionCapture || InView.bIsPlanarReflection)
 		{
 			return;
 		}
@@ -54,10 +55,19 @@ public:
 				return;
 			}
 
+			//only what this view drew, the buffers can be far bigger
+			const FIntRect Rect = UE::FXRenderingUtils::GetRawViewRectUnsafe(InView);
+			if (Rect.Width() <= 0 || Rect.Height() <= 0 || Rect.Max.X > Size.X || Rect.Max.Y > Size.Y)
+			{
+				return;
+			}
+
 			FRDGTextureRef Destination = RegisterExternalTexture(GraphBuilder, Texture, TEXT("WinterSurfaceCopy"));
 			GraphBuilder.UseInternalAccessMode(Destination);
 			FRHICopyTextureInfo Copy;
-			Copy.Size = FIntVector(Size.X, Size.Y, 1);
+			Copy.SourcePosition = FIntVector(Rect.Min.X, Rect.Min.Y, 0);
+			Copy.DestPosition = Copy.SourcePosition;
+			Copy.Size = FIntVector(Rect.Width(), Rect.Height(), 1);
 			AddCopyTexturePass(GraphBuilder, Source, Destination, Copy);
 			//decals sample it
 			GraphBuilder.UseExternalAccessMode(Destination, ERHIAccess::SRVMask);

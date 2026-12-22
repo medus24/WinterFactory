@@ -42,6 +42,9 @@ namespace WinterWallSolve
 	constexpr int PageTexels = SlotCells * SlotCells;   //one picture
 	constexpr float LeastWallHalf = 0.5f * CellCm + 0.5f;   //thin things leave no gap
 	constexpr float Nothing = -1.0e9f;
+	constexpr uint8_t NoRun = 255;          //no wall line in this cell
+	constexpr float RunStep = 8.0f;         //distance steps of a wall line, same in the shader
+	constexpr float ThinnestWall = 40.0f;   //half width up to this has a line
 
 	//margin around a tile
 	inline int MarginFor(float Stretch)
@@ -68,7 +71,29 @@ namespace WinterWallSolve
 	struct FTexel
 	{
 		uint8_t Value, High, Low;
+		uint8_t Run = NoRun;                //the wall's line, for a taken surface
 	};
+
+	//a wall's line seen from a cell: 5 bits the way it faces, 3 bits how far the cell lies off it
+	inline uint8_t RunCode(float FaceX, float FaceY, float Off)
+	{
+		constexpr float Half = 3.14159265f;
+		float Turn = std::atan2(FaceY, FaceX);
+		if (Turn < 0.0f)
+		{
+			Turn += Half;
+			Off = -Off;
+		}
+		int Step = static_cast<int>(Turn / Half * 32.0f + 0.5f);
+		if (Step >= 32)
+		{
+			Step -= 32;
+			Off = -Off;
+		}
+		const int Away = std::clamp(static_cast<int>((Off + 3.5f * RunStep) / RunStep + 0.5f), 0, 7);
+		const int Code = Step + 32 * Away;
+		return static_cast<uint8_t>(Code == NoRun ? Code - 32 : Code);
+	}
 
 	//heads and surfaces of a tile
 	struct FTileSurfaces
@@ -144,6 +169,7 @@ namespace WinterWallSolve
 			int Cell;
 			float Bottom, Top;
 			bool bStops;
+			uint8_t Run;                    //RunCode, thin stoppers only
 		};
 
 		int Cells;                          //per side
@@ -152,14 +178,26 @@ namespace WinterWallSolve
 		std::vector<FSpan> Spans;           //filled spans per cell
 		std::vector<float> Tops;            //surfaces per cell
 		std::vector<float> Highest;         //rain map height per cell
+		std::vector<FRaw> Sorted;           //Raw by cell, lowest first
+		std::vector<int> RawStart;
 
 		explicit FGrid(int InCells) : Cells(InCells) {}
 
+		//facing across the wall, through (X, Y)
+		uint8_t RunIn(int Cell, float X, float Y, float FaceX, float FaceY) const
+		{
+			const float Off = ((Cell % Cells + 0.5f) * CellCm - X) * FaceX + ((Cell / Cells + 0.5f) * CellCm - Y) * FaceY;
+			return RunCode(FaceX, FaceY, Off);
+		}
+
 		void Add(const FBox& Box)
 		{
+			const bool bLong = Box.HalfAlong >= Box.HalfAcross;
+			const bool bThin = Box.bStops && (bLong ? Box.HalfAcross : Box.HalfAlong) <= ThinnestWall;
 			ForCellsIn(Cells, Box.X, Box.Y, Box.AlongX, Box.AlongY, Box.HalfAlong, Box.HalfAcross, LeastWallHalf, [&](const int Cell)
 			{
-				Raw.push_back({ Cell, Box.Bottom, Box.Top, Box.bStops });
+				const uint8_t Run = bThin ? RunIn(Cell, Box.X, Box.Y, bLong ? -Box.AlongY : Box.AlongX, bLong ? Box.AlongX : Box.AlongY) : NoRun;
+				Raw.push_back({ Cell, Box.Bottom, Box.Top, Box.bStops, Run });
 			});
 		}
 
@@ -179,6 +217,34 @@ namespace WinterWallSolve
 			const int FirstY = std::max(0, static_cast<int>(std::floor(LowY / CellCm)));
 			const int LastY = std::min(Cells - 1, static_cast<int>(std::floor(HighY / CellCm)));
 			const float Aside = 0.5f * CellCm - 1.0f;
+
+			//thin from above: the line through its long side
+			float MiddleAtX = 0.0f, MiddleAtY = 0.0f;
+			const float Points = static_cast<float>(Triangles.size() / 3);
+			for (size_t At = 0; At + 3 <= Triangles.size(); At += 3)
+			{
+				MiddleAtX += Triangles[At] / Points;
+				MiddleAtY += Triangles[At + 1] / Points;
+			}
+			float XX = 0.0f, XY = 0.0f, YY = 0.0f;
+			for (size_t At = 0; At + 3 <= Triangles.size(); At += 3)
+			{
+				const float DX = Triangles[At] - MiddleAtX, DY = Triangles[At + 1] - MiddleAtY;
+				XX += DX * DX;
+				XY += DX * DY;
+				YY += DY * DY;
+			}
+			const float Long = 0.5f * std::atan2(2.0f * XY, XX - YY);
+			const float FaceX = -std::sin(Long), FaceY = std::cos(Long);
+			float Near = 1.0e9f, Far = -1.0e9f;
+			for (size_t At = 0; At + 3 <= Triangles.size(); At += 3)
+			{
+				const float Off = (Triangles[At] - MiddleAtX) * FaceX + (Triangles[At + 1] - MiddleAtY) * FaceY;
+				Near = std::min(Near, Off);
+				Far = std::max(Far, Off);
+			}
+			const bool bThin = bStops && Far - Near <= 2.0f * ThinnestWall;
+			const float Through = 0.5f * (Near + Far);
 			for (int Y = FirstY; Y <= LastY; ++Y)
 			{
 				for (int X = FirstX; X <= LastX; ++X)
@@ -206,7 +272,9 @@ namespace WinterWallSolve
 						Bottom = LeastZ;
 						Top = MostZ;
 					}
-					Raw.push_back({ Y * Cells + X, Bottom, Top, bStops });
+					const int Cell = Y * Cells + X;
+					const uint8_t Run = bThin ? RunIn(Cell, MiddleAtX + Through * FaceX, MiddleAtY + Through * FaceY, FaceX, FaceY) : NoRun;
+					Raw.push_back({ Cell, Bottom, Top, bStops, Run });
 				}
 			}
 		}
@@ -223,7 +291,8 @@ namespace WinterWallSolve
 			{
 				Start[Cell + 1] += Start[Cell];
 			}
-			std::vector<FRaw> Sorted(Raw.size());
+			Sorted.resize(Raw.size());
+			RawStart = Start;
 			std::vector<int> Next(Start.begin(), Start.end() - 1);
 			for (const FRaw& One : Raw)
 			{
@@ -281,12 +350,32 @@ namespace WinterWallSolve
 			const float Test = Height + TestHeight;
 			for (int At = SpanStart[Cell]; At < SpanStart[Cell + 1]; ++At)
 			{
-				if (Spans[At].Bottom <= Test && Spans[At].Top > Test)
+				//spans lie apart, lowest first
+				if (Spans[At].Bottom > Test)
+				{
+					break;
+				}
+				if (Spans[At].Top > Test)
 				{
 					return true;
 				}
 			}
 			return false;
+		}
+
+		//line of the thin piece standing on this surface
+		uint8_t RunAt(int Cell, float Height) const
+		{
+			const float Test = Height + TestHeight;
+			for (int At = RawStart[Cell]; At < RawStart[Cell + 1]; ++At)
+			{
+				const FRaw& One = Sorted[At];
+				if (One.Run != NoRun && One.Bottom <= Test && One.Top > Test)
+				{
+					return One.Run;
+				}
+			}
+			return NoRun;
 		}
 
 		//roof above
@@ -319,7 +408,7 @@ namespace WinterWallSolve
 	};
 
 	//walk a line over the surfaces
-	inline FLine March(const FGrid& Grid, int X, int Y, float Height, float DirX, float DirY, float Reach)
+	inline FLine March(const FGrid& Grid, int X, int Y, float Height, float DirX, float DirY, float Reach, bool bRoofed)
 	{
 		const int StepX = DirX > 0.0f ? 1 : -1;
 		const int StepY = DirY > 0.0f ? 1 : -1;
@@ -355,12 +444,13 @@ namespace WinterWallSolve
 			{
 				Here = Grid.Tops[Surface];
 			}
-			if (Line.Wall < 0.0f && Grid.Walled(Cell, Here))
+			const bool bStands = Grid.SpanStart[Cell + 1] > Grid.SpanStart[Cell];   //else no wall, no roof
+			if (bStands && Line.Wall < 0.0f && Grid.Walled(Cell, Here))
 			{
 				Line.Wall = Length * CellCm;
 			}
-			Line.bMisleads |= Line.Wall >= 0.0f || Grid.Walled(Cell, Height);
-			if (Grid.Overhead(Cell, Here))
+			Line.bMisleads = Line.bMisleads || Line.Wall >= 0.0f || (bStands && Grid.Walled(Cell, Height));
+			if (bStands && Grid.Overhead(Cell, Here))
 			{
 				Line.bOverhead = true;
 			}
@@ -368,6 +458,11 @@ namespace WinterWallSolve
 			{
 				//nothing is seen past what is in the way
 				Line.Edge = Length * CellCm;
+			}
+			//under a roof: past a wall nothing changes; in the open: only these two count
+			if (bRoofed ? Line.Wall >= 0.0f : Line.bMisleads && Line.bOverhead)
+			{
+				return Line;
 			}
 		}
 	}
@@ -383,14 +478,30 @@ namespace WinterWallSolve
 		}
 
 		//cover height around
+		//sample places, worked out once
+		struct FSampleOffsets
+		{
+			float X[9];
+			float Y[9];
+			FSampleOffsets()
+			{
+				for (int Place = 0; Place < 9; ++Place)
+				{
+					const float Reach = Place == 0 ? 0.0f : 600.0f * std::sqrt((Place - 0.5f) / 8.0f) / CellCm;
+					const float Turn = 2.39996323f * (Place - 1);
+					X[Place] = Reach * std::cos(Turn);
+					Y[Place] = Reach * std::sin(Turn);
+				}
+			}
+		};
+		static const FSampleOffsets Offsets;
+
 		float Heights = 0.0f;
 		int Found = 0;
 		for (int Place = 0; Place < 9; ++Place)
 		{
-			const float Reach = Place == 0 ? 0.0f : 600.0f * std::sqrt((Place - 0.5f) / 8.0f) / CellCm;
-			const float Turn = 2.39996323f * (Place - 1);
-			const int AtX = static_cast<int>(std::floor(X + 0.5f + Reach * std::cos(Turn)));
-			const int AtY = static_cast<int>(std::floor(Y + 0.5f + Reach * std::sin(Turn)));
+			const int AtX = static_cast<int>(std::floor(X + 0.5f + Offsets.X[Place]));
+			const int AtY = static_cast<int>(std::floor(Y + 0.5f + Offsets.Y[Place]));
 			if (AtX >= 0 && AtY >= 0 && AtX < N && AtY < N && Grid.Highest[AtY * N + AtX] > Height + TestHeight)
 			{
 				Heights += Grid.Highest[AtY * N + AtX] - Height;
@@ -403,14 +514,20 @@ namespace WinterWallSolve
 		float Nearest = 1.0e9f;
 		bool bMisleads = false;
 		bool bOverhead = false;
+		const bool bRoofed = Grid.Overhead(Cell, Height);
 		for (int Line = 0; Line < Lines; ++Line)
 		{
-			Seen[Line] = March(Grid, X, Y, Height, DirX[Line], DirY[Line], Radius);
+			Seen[Line] = March(Grid, X, Y, Height, DirX[Line], DirY[Line], Radius, bRoofed);
 			bMisleads |= Seen[Line].bMisleads;
 			bOverhead |= Seen[Line].bOverhead;
 			if (Seen[Line].Edge >= 0.0f && Seen[Line].Edge < Nearest)
 			{
 				Nearest = Seen[Line].Edge;
+			}
+			//open surface: the answer is known
+			if (!bRoofed && bMisleads && bOverhead)
+			{
+				return UseCircle;
 			}
 		}
 		//nothing in the way
@@ -418,7 +535,7 @@ namespace WinterWallSolve
 		{
 			return UseCircle;
 		}
-		if (!Grid.Overhead(Cell, Height))
+		if (!bRoofed)
 		{
 			//open sky, higher ground
 			return bOverhead ? UseCircle : OpenSky;
@@ -511,24 +628,50 @@ namespace WinterWallSolve
 
 		//does the cover change near
 		const int Reach = static_cast<int>(std::ceil(MostRadius * Stretch / CellCm));
-		std::vector<float> Least(Grid.Highest), Most(Grid.Highest);
-		for (int Pass = 0; Pass < 2; ++Pass)
+		std::vector<float> TempLeast(N * N), TempMost(N * N);
+		std::vector<float> Least(N * N), Most(N * N);
+		std::vector<int> MinQ(N), MaxQ(N);
+		//least and most within reach, each cell visited once
+		const auto SlideLine = [&](const float* SrcLeast, const float* SrcMost, float* DstLeast, float* DstMost, int Stride)
 		{
-			const std::vector<float> FromLeast = Least, FromMost = Most;
-			for (int Y = 0; Y < N; ++Y)
+			int MinH = 0, MinT = 0;
+			int MaxH = 0, MaxT = 0;
+			const int InitEnd = std::min(Reach, N);
+			for (int K = 0; K < InitEnd; ++K)
 			{
-				for (int X = 0; X < N; ++X)
-				{
-					const int Place = Pass == 0 ? X : Y;
-					const int Along = Pass == 0 ? 1 : N;
-					const int Cell = Y * N + X;
-					for (int Step = std::max(-Reach, -Place); Step <= std::min(Reach, N - 1 - Place); ++Step)
-					{
-						Least[Cell] = std::min(Least[Cell], FromLeast[Cell + Step * Along]);
-						Most[Cell] = std::max(Most[Cell], FromMost[Cell + Step * Along]);
-					}
-				}
+				const float VL = SrcLeast[K * Stride];
+				const float VM = SrcMost[K * Stride];
+				while (MinT > MinH && SrcLeast[MinQ[MinT - 1] * Stride] >= VL) --MinT;
+				MinQ[MinT++] = K;
+				while (MaxT > MaxH && SrcMost[MaxQ[MaxT - 1] * Stride] <= VM) --MaxT;
+				MaxQ[MaxT++] = K;
 			}
+			for (int P = 0; P < N; ++P)
+			{
+				const int Add = P + Reach;
+				if (Add < N)
+				{
+					const float VL = SrcLeast[Add * Stride];
+					const float VM = SrcMost[Add * Stride];
+					while (MinT > MinH && SrcLeast[MinQ[MinT - 1] * Stride] >= VL) --MinT;
+					MinQ[MinT++] = Add;
+					while (MaxT > MaxH && SrcMost[MaxQ[MaxT - 1] * Stride] <= VM) --MaxT;
+					MaxQ[MaxT++] = Add;
+				}
+				const int Rem = P - Reach;
+				while (MinH < MinT && MinQ[MinH] < Rem) ++MinH;
+				while (MaxH < MaxT && MaxQ[MaxH] < Rem) ++MaxH;
+				DstLeast[P * Stride] = SrcLeast[MinQ[MinH] * Stride];
+				DstMost[P * Stride] = SrcMost[MaxQ[MaxH] * Stride];
+			}
+		};
+		for (int Y = 0; Y < N; ++Y)
+		{
+			SlideLine(Grid.Highest.data() + Y * N, Grid.Highest.data() + Y * N, TempLeast.data() + Y * N, TempMost.data() + Y * N, 1);
+		}
+		for (int X = 0; X < N; ++X)
+		{
+			SlideLine(TempLeast.data() + X, TempMost.data() + X, Least.data() + X, Most.data() + X, N);
 		}
 
 		float DirX[Lines], DirY[Lines];
@@ -586,14 +729,25 @@ namespace WinterWallSolve
 		{
 			float Height;
 			uint8_t Value;
+			uint8_t Run;
 		};
-		std::vector<std::vector<FKept>> Kept(SlotCells * SlotCells);
+		//all kept surfaces in one list, a span per cell
+		struct FCellSpan
+		{
+			int Start = 0;
+			int Count = 0;
+		};
+		constexpr int TotalSlotCells = SlotCells * SlotCells;
+		std::vector<FKept> KeptData;
+		KeptData.reserve(TotalSlotCells * 2);
+		std::vector<FCellSpan> CellSpans(TotalSlotCells);
 		for (int Y = 0; Y < SlotCells; ++Y)
 		{
 			for (int X = 0; X < SlotCells; ++X)
 			{
 				const int Cell = (Y + Margin) * N + X + Margin;
-				std::vector<FKept>& Here = Kept[Y * SlotCells + X];
+				const int Flat = Y * SlotCells + X;
+				CellSpans[Flat].Start = static_cast<int>(KeptData.size());
 				for (int At = Grid.TopStart[Cell]; At < Grid.TopStart[Cell + 1]; ++At)
 				{
 					bool bKeep = Marked[At] != UseCircle;
@@ -604,9 +758,10 @@ namespace WinterWallSolve
 					}
 					if (bKeep)
 					{
-						Here.push_back({ Grid.Tops[At], Marked[At] });
+						KeptData.push_back({ Grid.Tops[At], Marked[At], Marked[At] == WallCell ? Grid.RunAt(Cell, Grid.Tops[At]) : NoRun });
 					}
 				}
+				CellSpans[Flat].Count = static_cast<int>(KeptData.size()) - CellSpans[Flat].Start;
 			}
 		}
 
@@ -615,9 +770,9 @@ namespace WinterWallSolve
 		for (;; --PileLimit)
 		{
 			size_t Total = 0;
-			for (const std::vector<FKept>& Here : Kept)
+			for (const FCellSpan& Span : CellSpans)
 			{
-				Total += std::min(Here.size(), static_cast<size_t>(PileLimit));
+				Total += std::min(Span.Count, PileLimit);
 			}
 			if (Total <= static_cast<size_t>(MaxPages) * PageTexels)
 			{
@@ -625,15 +780,16 @@ namespace WinterWallSolve
 			}
 		}
 		float Base = 1.0e9f;
-		for (std::vector<FKept>& Here : Kept)
+		for (FCellSpan& Span : CellSpans)
 		{
-			if (static_cast<int>(Here.size()) > PileLimit)
+			if (Span.Count > PileLimit)
 			{
-				Here.erase(Here.begin(), Here.end() - PileLimit);
+				Span.Start += Span.Count - PileLimit;
+				Span.Count = PileLimit;
 			}
-			if (!Here.empty())
+			if (Span.Count > 0)
 			{
-				Base = std::min(Base, Here.front().Height);
+				Base = std::min(Base, KeptData[Span.Start].Height);
 			}
 		}
 
@@ -646,14 +802,15 @@ namespace WinterWallSolve
 		}
 		Out.Base = std::floor(Base / HeightStep) * HeightStep;
 		Out.Heads.reserve(PageTexels);
-		for (const std::vector<FKept>& Here : Kept)
+		for (const FCellSpan& Span : CellSpans)
 		{
 			const int Start = static_cast<int>(Out.Surfaces.size());
-			Out.Heads.push_back({ static_cast<uint8_t>(Here.size()), static_cast<uint8_t>(Start / 256), static_cast<uint8_t>(Start % 256) });
-			for (const FKept& One : Here)
+			Out.Heads.push_back({ static_cast<uint8_t>(Span.Count), static_cast<uint8_t>(Start / 256), static_cast<uint8_t>(Start % 256) });
+			for (int Index = Span.Start; Index < Span.Start + Span.Count; ++Index)
 			{
+				const FKept& One = KeptData[Index];
 				const int Steps = std::min(HighestStep, static_cast<int>((One.Height - Out.Base) / HeightStep + 0.5f));
-				Out.Surfaces.push_back({ One.Value, static_cast<uint8_t>(Steps / 256), static_cast<uint8_t>(Steps % 256) });
+				Out.Surfaces.push_back({ One.Value, static_cast<uint8_t>(Steps / 256), static_cast<uint8_t>(Steps % 256), One.Run });
 			}
 		}
 	}

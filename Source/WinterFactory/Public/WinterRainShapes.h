@@ -17,10 +17,13 @@ public:
 
 	//queue squares to look at
 	void Begin(UWorld& Owner, const FVector2D& Around, double Reach, bool bNear);
-	bool IsBusy() const { return !Waiting.IsEmpty(); }
+	bool IsBusy() const { return !Waiting.IsEmpty() || !Uploads.IsEmpty(); }
 
-	//true when a changed look is done
-	bool Step(UWorld& Owner);
+	//true when a changed look is done; bAtOnce: all of it in this call
+	bool Step(UWorld& Owner, bool bAtOnce);
+
+	//look at every square again
+	void Forget() { Seen.Reset(); }
 
 	//false = list unreadable
 	bool IsAvailable() const { return bAvailable; }
@@ -40,15 +43,28 @@ private:
 	};
 	using FGroupKey = TPair<TWeakObjectPtr<UInstancedStaticMeshComponent>, FIntPoint>;
 
+	//changed group waiting for its copy
+	struct FUpload
+	{
+		TWeakObjectPtr<UInstancedStaticMeshComponent> Source;
+		FIntPoint Place;
+		TArray<FTransform> Places;
+		uint64 Sum;
+	};
+
 	const FOcclusionShapeDataOctree* FindList(const UWorld& Owner);
 
-	//true if a group changed
+	//true if the copy was filled
+	bool Fill(UWorld& Owner, const FUpload& Upload);
+
+	//true if a group went away
 	bool LookAt(UWorld& Owner, const FOcclusionShapeDataOctree& List, const FIntPoint& Place);
 
 	//an empty mesh component like the game's
 	UInstancedStaticMeshComponent* MakeCopy(UWorld& Owner, const UInstancedStaticMeshComponent& Source, const FIntPoint& Place);
 
 	TMap<FGroupKey, FGroup> Groups;
+	TArray<FUpload> Uploads;              //copies still to fill, nearest first
 	TArray<FIntPoint> Waiting;            //squares still to look at, nearest last
 	TSet<FIntPoint> Searching;            //only searched for the change
 	TMap<FIntPoint, int32> Seen;          //squares and their shape count

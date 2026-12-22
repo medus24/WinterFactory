@@ -57,6 +57,9 @@ struct WINTERFACTORY_API FWinterSettings
 	//Other
 	UPROPERTY() bool bOtherSnow = false;
 
+	//Glass, a layer of its own
+	UPROPERTY() bool bGlassSnow = false;
+
 	//Snow texture
 	UPROPERTY() float SnowTexture = 0.24f;
 
@@ -111,9 +114,13 @@ struct WINTERFACTORY_API FWinterSettings
 	//Snowfall render distance [m]
 	UPROPERTY() float SnowfallRange = 5.0f;
 
-	static constexpr float SnowMin = 2.0f;
+	//Snowfall sideways wind [m/s in calm weather]
+	UPROPERTY() float SnowfallWind = 0.4f;
 
-	static constexpr float SnowSize = 1.0f;
+	//Whiter snowfall
+	UPROPERTY() bool bSnowfallWhite = false;
+
+	static constexpr float SnowMin = 2.0f;
 
 	//Snow drift
 	UPROPERTY() bool bSnowDrift = true;
@@ -123,6 +130,9 @@ struct WINTERFACTORY_API FWinterSettings
 
 	//No snowfall under cover
 	UPROPERTY() bool bSnowfallCover = true;
+
+	//Snowfall moves out from under a roof
+	UPROPERTY() bool bSnowfallShift = true;
 
 	//Mute rain
 	UPROPERTY() bool bMuteRain = true;

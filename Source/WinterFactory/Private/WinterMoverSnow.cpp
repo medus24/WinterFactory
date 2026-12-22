@@ -23,6 +23,8 @@ namespace
 	constexpr float CoverLengthCm = WinterTuning::MoverRayLength;
 	constexpr float CoverTiltDegrees = 35.0f;
 	constexpr int32 CoverRays = 5;
+	//things looked at per frame, so a full list does not cast at once
+	constexpr int32 CoverPerFrame = 4;
 
 	//bounding sphere in cm
 	constexpr float MinRadiusCm = 50.0f;
@@ -61,7 +63,30 @@ float FWinterMoverSnow::CoverOf(UWorld& World, AActor& Thing, const FVector& Ori
 	return float(Blocked) / float(CoverRays);
 }
 
-void FWinterMoverSnow::Update(UWorld& World, const FVector& CameraLocation, const float DeltaTime, UMaterialParameterCollectionInstance& Parameters, const bool bVehicles, const bool bCreatures, const bool bPlayers)
+FWinterMoverSnow::~FWinterMoverSnow()
+{
+	Unbind();
+}
+
+void FWinterMoverSnow::Unbind()
+{
+	if (PostTickHandle.IsValid())
+	{
+		FWorldDelegates::OnWorldPostActorTick.Remove(PostTickHandle);
+		PostTickHandle.Reset();
+	}
+}
+
+void FWinterMoverSnow::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*TickType*/, const float /*DeltaSeconds*/)
+{
+	UMaterialParameterCollectionInstance* Parameters = Target.Get();
+	if (Parameters && TickedWorld && TickedWorld == World.Get())
+	{
+		WriteSlots(*Parameters);
+	}
+}
+
+void FWinterMoverSnow::Update(UWorld& InWorld, const FVector& CameraLocation, const float DeltaTime, UMaterialParameterCollectionInstance& Parameters, const bool bVehicles, const bool bCreatures, const bool bPlayers)
 {
 	const double Now = FPlatformTime::Seconds();
 
@@ -75,10 +100,9 @@ void FWinterMoverSnow::Update(UWorld& World, const FVector& CameraLocation, cons
 			float DistanceSquared;
 		};
 		TArray<FNear> Found;
-		const auto Consider = [&](UObject* Object)
+		const auto ConsiderActor = [&](AActor* Thing)
 		{
-			AActor* Thing = Cast<AActor>(Object);
-			if (Thing && IsValid(Thing) && Thing->GetWorld() == &World && !Thing->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
+			if (Thing && IsValid(Thing) && Thing->GetWorld() == &InWorld && !Thing->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject))
 			{
 				const float DistanceSquared = FVector::DistSquared(Thing->GetActorLocation(), CameraLocation);
 				if (DistanceSquared < RangeCm * RangeCm)
@@ -87,17 +111,45 @@ void FWinterMoverSnow::Update(UWorld& World, const FVector& CameraLocation, cons
 				}
 			}
 		};
-		if (bVehicles)
+		if (ActorCache)
 		{
-			ForEachObjectOfClass(AFGVehicle::StaticClass(), Consider, true);
+			if (bVehicles)
+			{
+				for (const TWeakObjectPtr<AFGVehicle>& Weak : ActorCache->GetVehicles())
+				{
+					ConsiderActor(Weak.Get());
+				}
+			}
+			if (bCreatures)
+			{
+				for (const TWeakObjectPtr<AFGCreature>& Weak : ActorCache->GetCreatures())
+				{
+					ConsiderActor(Weak.Get());
+				}
+			}
+			if (bPlayers)
+			{
+				for (const TWeakObjectPtr<AFGCharacterPlayer>& Weak : ActorCache->GetPlayers())
+				{
+					ConsiderActor(Weak.Get());
+				}
+			}
 		}
-		if (bCreatures)
+		else
 		{
-			ForEachObjectOfClass(AFGCreature::StaticClass(), Consider, true);
-		}
-		if (bPlayers)
-		{
-			ForEachObjectOfClass(AFGCharacterPlayer::StaticClass(), Consider, true);
+			const auto Consider = [&](UObject* Object) { ConsiderActor(Cast<AActor>(Object)); };
+			if (bVehicles)
+			{
+				ForEachObjectOfClass(AFGVehicle::StaticClass(), Consider, true);
+			}
+			if (bCreatures)
+			{
+				ForEachObjectOfClass(AFGCreature::StaticClass(), Consider, true);
+			}
+			if (bPlayers)
+			{
+				ForEachObjectOfClass(AFGCharacterPlayer::StaticClass(), Consider, true);
+			}
 		}
 		Found.Sort([](const FNear& A, const FNear& B) { return A.DistanceSquared < B.DistanceSquared; });
 
@@ -118,6 +170,7 @@ void FWinterMoverSnow::Update(UWorld& World, const FVector& CameraLocation, cons
 	}
 
 	//check cover
+	int32 Checked = 0;
 	for (const TWeakObjectPtr<AActor>& Key : Nearest)
 	{
 		AActor* Thing = Key.Get();
@@ -126,8 +179,9 @@ void FWinterMoverSnow::Update(UWorld& World, const FVector& CameraLocation, cons
 		{
 			continue;
 		}
-		if (Now >= State->NextCheck)
+		if (Now >= State->NextCheck && Checked < CoverPerFrame)
 		{
+			++Checked;
 			//(spread over time by the thing's id)
 			State->NextCheck = Now + CoverSeconds * (0.75 + 0.5 * double(Thing->GetUniqueID() % 8) / 8.0);
 			FVector Origin, Extent;
@@ -135,7 +189,7 @@ void FWinterMoverSnow::Update(UWorld& World, const FVector& CameraLocation, cons
 			//sphere moves with the thing
 			State->Middle = Thing->GetActorTransform().InverseTransformPositionNoScale(Origin);
 			State->Radius = FMath::Clamp(FMath::FloorToFloat(Extent.Size()) + 30.0f, MinRadiusCm, MaxRadiusCm);
-			const float Cover = CoverOf(World, *Thing, Origin, Extent);
+			const float Cover = CoverOf(InWorld, *Thing, Origin, Extent);
 			State->Target = 1.0f - FMath::SmoothStep(0.2f, 0.8f, Cover);
 			if (State->bNew)
 			{
@@ -148,51 +202,71 @@ void FWinterMoverSnow::Update(UWorld& World, const FVector& CameraLocation, cons
 		State->Amount = FMath::Clamp(State->Target, State->Amount - Step, State->Amount + Step);
 	}
 
-	WriteSlots(Parameters);
+	World = &InWorld;
+	Target = &Parameters;
+	if (!PostTickHandle.IsValid())
+	{
+		PostTickHandle = FWorldDelegates::OnWorldPostActorTick.AddRaw(this, &FWinterMoverSnow::OnPostActorTick);
+	}
 }
 
 void FWinterMoverSnow::WriteSlots(UMaterialParameterCollectionInstance& Parameters)
 {
+	const FLinearColor None(0.0f, 0.0f, 0.0f, 0.0f);
 	if (Names.IsEmpty())
 	{
-		for (int32 Slot = 0; Slot < Slots; ++Slot)
+		for (const TCHAR* Kind : { TEXT("MoverSlot"), TEXT("MoverPlace"), TEXT("MoverTurn") })
 		{
-			Names.Add(FName(*FString::Printf(TEXT("MoverSlot%d"), Slot)));
+			for (int32 Slot = 0; Slot < Slots; ++Slot)
+			{
+				Names.Add(FName(*FString::Printf(TEXT("%s%d"), Kind, Slot)));
+			}
 		}
-		Written.Init(FLinearColor(0.0f, 0.0f, 0.0f, 0.0f), Slots);
-		Written[0] = FLinearColor(1.0f, 1.0f, 1.0f, 1.0f);    //(differs, so the first call writes)
+		//(differs from any value, so the first call writes all)
+		Written.Init(FLinearColor(-1.0f, -1.0f, -1.0f, -1.0f), Names.Num());
 	}
 
 	for (int32 Slot = 0; Slot < Slots; ++Slot)
 	{
-		FLinearColor Value(0.0f, 0.0f, 0.0f, 0.0f);
-		AActor* Thing = Nearest.IsValidIndex(Slot) ? Nearest[Slot].Get() : nullptr;
+		FLinearColor Values[3] = { None, None, None };
+		const AActor* Thing = Nearest.IsValidIndex(Slot) ? Nearest[Slot].Get() : nullptr;
 		const FState* State = Thing ? States.Find(Nearest[Slot]) : nullptr;
 		if (Thing && State)
 		{
 			const FVector Origin = Thing->GetActorTransform().TransformPositionNoScale(State->Middle);
-			Value = FLinearColor(Origin.X, Origin.Y, Origin.Z, State->Radius + 0.99f * State->Amount);
+			const FVector Place = Thing->GetActorLocation();
+			const FQuat Turn = Thing->GetActorQuat();
+			Values[0] = FLinearColor(Origin.X, Origin.Y, Origin.Z, State->Radius + 0.99f * State->Amount);
+			Values[1] = FLinearColor(Place.X, Place.Y, Place.Z, 0.0f);
+			Values[2] = FLinearColor(Turn.X, Turn.Y, Turn.Z, Turn.W);
 		}
-		if (!Written[Slot].Equals(Value, 0.0f))
+		for (int32 Kind = 0; Kind < 3; ++Kind)
 		{
-			Written[Slot] = Value;
-			Parameters.SetVectorParameterValue(Names[Slot], Value);
+			const int32 At = Kind * Slots + Slot;
+			if (!Written[At].Equals(Values[Kind], 0.0f))
+			{
+				Written[At] = Values[Kind];
+				Parameters.SetVectorParameterValue(Names[At], Values[Kind]);
+			}
 		}
 	}
 }
 
 void FWinterMoverSnow::Clear(UMaterialParameterCollectionInstance* Parameters)
 {
+	Unbind();
 	States.Reset();
 	Nearest.Reset();
 	NextList = 0.0;
-	if (Parameters && !Names.IsEmpty())
+	if (Parameters)
 	{
-		for (int32 Slot = 0; Slot < Slots; ++Slot)
+		for (const FName& Name : Names)
 		{
-			Parameters->SetVectorParameterValue(Names[Slot], FLinearColor(0.0f, 0.0f, 0.0f, 0.0f));
+			Parameters->SetVectorParameterValue(Name, FLinearColor(0.0f, 0.0f, 0.0f, 0.0f));
 		}
 	}
+	World.Reset();
+	Target.Reset();
 	Written.Reset();
 	Names.Reset();
 }

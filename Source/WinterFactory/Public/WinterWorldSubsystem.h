@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Containers/Ticker.h"
 #include "Subsystems/WorldSubsystem.h"
+#include "WinterCore.h"
 #include "WinterAtmosphere.h"
 #include "WinterRainMap.h"
 #include "WinterWallMap.h"
@@ -53,6 +54,9 @@ private:
 
 	FWinterSettings AppliedSettings;
 
+	//shared actor cache
+	FWinterActorCache ActorCache;
+
 	//features
 	FWinterOverlay Overlay;             //overlay (far snow)
 	FWinterStencilMarker StencilMarker; //markers
@@ -72,6 +76,7 @@ private:
 
 	//delay before game check
 	int32 CheckTicks = 0;
+	bool bReadSettings = false;
 	bool bAssumptionsChecked = false;
 	//stopped by the weather list
 	bool bWinterAway = false;

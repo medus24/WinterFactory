@@ -1,5 +1,6 @@
 #include "WinterWallMap.h"
 #include "AbstractInstanceManager.h"
+#include "Async/Async.h"
 #include "Buildables/FGBuildable.h"
 #include "Buildables/FGBuildableFoundation.h"
 #include "Buildables/FGBuildableStair.h"
@@ -12,6 +13,7 @@
 #include "InstanceData.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialParameterCollectionInstance.h"
+#include "Misc/QueuedThreadPool.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "UObject/UnrealType.h"
 #include "UObject/UObjectHash.h"
@@ -34,11 +36,15 @@ namespace
 	constexpr int32 WatchEvery = 4;
 	//time budgets per frame
 	constexpr double ScanBudget = 0.0015;
+	//what the scan always gets
+	constexpr double ScanLeast = 0.0004;
 	constexpr double WatchBudget = 0.00025;
 	//pieces being built are hidden
 	constexpr double HiddenScale = 0.02;
 	//background tiles at once
-	constexpr int32 MostJobs = 3;
+	constexpr int32 MostJobs = 2;
+	//stack of a solving thread
+	constexpr uint32 SolveStack = 1024 * 1024;
 
 	const FName OnParameter(TEXT("WallMapOn"));
 
@@ -54,6 +60,21 @@ namespace
 				Use(*Component);
 			}
 		}, true);
+	}
+
+	//pieces with holes, the snow goes through; no game data says so, collision boxes are solid
+	bool HasHoles(const FString& Name)
+	{
+		const auto Has = [&Name](const TCHAR* Part) { return Name.Contains(Part); };
+		return Has(TEXT("Railing")) || Has(TEXT("Frame")) || (Has(TEXT("Fence")) && !Has(TEXT("Tarp")))
+			|| (Has(TEXT("_Gate")) && !Has(TEXT("Automated")));
+	}
+
+	//piece within a square around a point
+	bool IsNear(const FInstancedStaticMeshInstanceData& Instance, const FTransform& ToWorld, const bool bIdentity, const FVector2D& Around, const double Reach)
+	{
+		const FVector Place = WinterInstanceLocation(Instance.Transform, ToWorld, bIdentity);
+		return FMath::Abs(Place.X - Around.X) <= Reach && FMath::Abs(Place.Y - Around.Y) <= Reach;
 	}
 
 	//order independent number per piece
@@ -111,7 +132,13 @@ void FWinterWallMap::Start(UWorld& InWorld)
 	WatchDelay = 0;
 	bWatching = false;
 	bPiecesChanged = false;
+	bRecheck = false;
+	bLoading = false;
+	Updates = 0;
 	bWarnedFull = false;
+	//own threads, not the engine's workers: with few cores a long solve there froze the game
+	Solvers = FQueuedThreadPool::Allocate();
+	verify(Solvers->Create(MostJobs, SolveStack, TPri_BelowNormal, TEXT("WinterWalls")));
 	TickerHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FWinterWallMap::Tick), 0.0f);
 	bRunning = true;
 }
@@ -133,6 +160,9 @@ void FWinterWallMap::Stop()
 		Job.Result.Wait();
 	}
 	Jobs.Empty();
+	Solvers->Destroy();
+	delete Solvers;
+	Solvers = nullptr;
 	const UWorld* Owner = World.Get();
 	if (Owner && !Owner->bIsTearingDown)
 	{
@@ -185,10 +215,14 @@ void FWinterWallMap::Update(const float InRange, const float InStretch)
 	Stretch = InStretch;
 	WriteOn(true);
 
+	const bool bSettle = WinterSettleCheck(Updates++);
+	bRecheck |= bSettle;
+	bLoading &= !bSettle;
 	if (!Coming.IsValid())
 	{
-		if (!Scan.IsValid() || bPiecesChanged || FVector2D::Distance(Middle, ScanAt) > MoveStep || ScanRange != Range)
+		if (!Scan.IsValid() || bRecheck || bPiecesChanged || FVector2D::Distance(Middle, ScanAt) > MoveStep || ScanRange != Range)
 		{
+			bRecheck = false;
 			StartScan(Where);
 		}
 		else if (!bWatching && ++WatchDelay >= WatchEvery)
@@ -264,8 +298,10 @@ void FWinterWallMap::ReadPieceKinds()
 		{
 			continue;
 		}
-		const bool bStops = Stops && Stops->GetPropertyValue_InContainer(Defaults);
-		const bool bWalked = Class->IsChildOf(AFGBuildableFoundation::StaticClass()) || Class->IsChildOf(AFGBuildableStair::StaticClass());
+		//everything closed but foundations is in the way, the game leaves many walls unflagged
+		const bool bFoundation = Class->IsChildOf(AFGBuildableFoundation::StaticClass());
+		const bool bStops = !HasHoles(Class->GetName()) && (!bFoundation || (Stops && Stops->GetPropertyValue_InContainer(Defaults)));
+		const bool bWalked = bFoundation || Class->IsChildOf(AFGBuildableStair::StaticClass());
 		for (const FInstanceData& Instance : Data->GetInstanceData())
 		{
 			if (Instance.StaticMesh)
@@ -313,18 +349,21 @@ TSharedPtr<const FWinterWallMap::FShape> FWinterWallMap::ReadShape(UStaticMesh& 
 	return Shape;
 }
 
-//known meshes and new ones
-void FWinterWallMap::ListPieceMeshes(FMeshList& Out) const
+//known meshes and new ones, true if any is new
+bool FWinterWallMap::ListPieceMeshes(FMeshList& Out) const
 {
 	Out.Reset();
-	ForEachPieceMesh(*World, [this, &Out](ULightweightHierarchicalInstancedStaticMeshComponent& Component)
+	bool bUnknown = false;
+	ForEachPieceMesh(*World, [this, &Out, &bUnknown](ULightweightHierarchicalInstancedStaticMeshComponent& Component)
 	{
 		const FPiece* Piece = Pieces.Find(Component.GetStaticMesh());
+		bUnknown |= !Piece;
 		if (!Piece || Piece->bStops || Piece->bWalked)
 		{
 			Out.Add(&Component);
 		}
 	});
+	return bUnknown;
 }
 
 //watch places, pieces get moved after building
@@ -342,14 +381,21 @@ void FWinterWallMap::StartWatch()
 void FWinterWallMap::ContinueWatch()
 {
 	const double Begun = FPlatformTime::Seconds();
+	const double Reach = ScanRange + ScanMargin;
 	while (WatchComponent < Watched.Num())
 	{
 		const ULightweightHierarchicalInstancedStaticMeshComponent* Component = Watched[WatchComponent].Get();
 		const UStaticMesh* Mesh = Component ? Component->GetStaticMesh() : nullptr;
 		const int32 Count = Mesh ? Component->PerInstanceSMData.Num() : 0;
+		const FTransform ToWorld = Component ? Component->GetComponentTransform() : FTransform::Identity;
+		const bool bIdentity = ToWorld.Equals(FTransform::Identity, 1.e-4f);
 		for (const int32 End = FMath::Min(Count, WatchInstance + 512); WatchInstance < End; ++WatchInstance)
 		{
-			WatchSum += PlaceNumber(Component->PerInstanceSMData[WatchInstance], Mesh);
+			const FInstancedStaticMeshInstanceData& Data = Component->PerInstanceSMData[WatchInstance];
+			if (IsNear(Data, ToWorld, bIdentity, ScanAt, Reach))
+			{
+				WatchSum += PlaceNumber(Data, Mesh);
+			}
 		}
 		if (WatchInstance >= Count)
 		{
@@ -369,21 +415,20 @@ void FWinterWallMap::ContinueWatch()
 void FWinterWallMap::StartScan(const FVector& Where)
 {
 	//new mesh, read classes again
-	bool bUnknown = false;
-	ForEachPieceMesh(*World, [this, &bUnknown](const ULightweightHierarchicalInstancedStaticMeshComponent& Component)
-	{
-		bUnknown |= !Pieces.Contains(Component.GetStaticMesh());
-	});
-	if (bUnknown)
+	if (ListPieceMeshes(ComingComponents))
 	{
 		ReadPieceKinds();
-		//not a building piece
-		ForEachPieceMesh(*World, [this](const ULightweightHierarchicalInstancedStaticMeshComponent& Component)
+		//still unknown: not a building piece
+		for (const TWeakObjectPtr<ULightweightHierarchicalInstancedStaticMeshComponent>& Weak : ComingComponents)
 		{
-			Pieces.FindOrAdd(Component.GetStaticMesh());
-		});
+			if (const ULightweightHierarchicalInstancedStaticMeshComponent* Component = Weak.Get())
+			{
+				Pieces.FindOrAdd(Component->GetStaticMesh());
+			}
+		}
+		//the classes can change what counts
+		ListPieceMeshes(ComingComponents);
 	}
-	ListPieceMeshes(ComingComponents);
 
 	Coming = MakeShared<FScan>();
 	ComingShapes.Reset();
@@ -402,6 +447,7 @@ void FWinterWallMap::ContinueScan()
 {
 	const double Begun = FPlatformTime::Seconds();
 	const double Reach = ScanRange + ScanMargin;
+	const double Budget = bLoading ? TNumericLimits<double>::Max() : FMath::Max(ScanLeast, ScanBudget - WinterTimeSpent());
 	int32 Since = 0;
 	bool bTimeUp = false;
 	while (ComingComponent < ComingComponents.Num() && !bTimeUp)
@@ -428,16 +474,23 @@ void FWinterWallMap::ContinueScan()
 			}
 		}
 
+		const FTransform ToWorld = Component ? Component->GetComponentTransform() : FTransform::Identity;
+		const bool bIdentity = ToWorld.Equals(FTransform::Identity, 1.e-4f);
 		for (; ComingInstance < Count; ++ComingInstance)
 		{
 			if (++Since >= 128)
 			{
 				Since = 0;
-				if (FPlatformTime::Seconds() - Begun > ScanBudget)
+				if (FPlatformTime::Seconds() - Begun > Budget)
 				{
 					bTimeUp = true;
 					break;
 				}
+			}
+			//far ones before the costly transform
+			if (!Component->PerInstanceSMData.IsValidIndex(ComingInstance) || !IsNear(Component->PerInstanceSMData[ComingInstance], ToWorld, bIdentity, ScanAt, Reach))
+			{
+				continue;
 			}
 			FTransform Transform;
 			if (!Component->GetInstanceTransform(ComingInstance, Transform, true))
@@ -451,10 +504,6 @@ void FWinterWallMap::ContinueScan()
 				continue;
 			}
 			const FVector Location = Transform.GetLocation();
-			if (FMath::Abs(Location.X - ScanAt.X) > Reach || FMath::Abs(Location.Y - ScanAt.Y) > Reach)
-			{
-				continue;
-			}
 			FBin& Bin = Coming->Bins.FindOrAdd(TileOf(FVector2D(Location.X, Location.Y)));
 			Bin.Instances.Add({ FTransform3f(Transform), Shape });
 			Bin.bStops |= Piece->Shape->bStops;
@@ -476,6 +525,8 @@ void FWinterWallMap::ContinueScan()
 	}
 	Scan = Coming;
 	ScanSum = ComingSum;
+	//the pieces are in
+	bLoading &= Scan->Bins.IsEmpty();
 	Coming.Reset();
 	ComingComponents.Reset();
 	ComingShapes.Reset();
@@ -565,7 +616,7 @@ void FWinterWallMap::LaunchJobs()
 		const uint32 Signature = SignatureAt(Tile, bStops);
 
 		//worker only reads
-		Jobs.Add({ Tile, Signature, Stretch, UE::Tasks::Launch(UE_SOURCE_LOCATION, [Look = Scan, Tile, Reach = Stretch]()
+		Jobs.Add({ Tile, Signature, Stretch, AsyncPool(*Solvers, [Look = Scan, Tile, Reach = Stretch]()
 		{
 			//grid corner
 			const int32 Margin = WinterWallSolve::MarginFor(Reach);
@@ -665,7 +716,7 @@ void FWinterWallMap::LaunchJobs()
 			TSharedPtr<FResult> Result = MakeShared<FResult>();
 			WinterWallSolve::SolveTile(Grid, Result->Surfaces, Reach);
 			return Result;
-		}, UE::Tasks::ETaskPriority::BackgroundNormal) });
+		}) });
 	}
 }
 
@@ -716,14 +767,14 @@ void FWinterWallMap::Apply(const FIntPoint& Tile, const uint32 Signature, const 
 		TArray<FColor> Pixels;
 		for (int32 Picture = 0; Picture < Needed; ++Picture)
 		{
-			//red = share, green blue = height
+			//red = share, green blue = height, alpha = wall line
 			const std::vector<WinterWallSolve::FTexel>& From = Picture == 0 ? Surfaces.Heads : Surfaces.Surfaces;
 			const int32 First = Picture == 0 ? 0 : (Picture - 1) * WinterWallSolve::PageTexels;
 			Pixels.Init(FColor(0, 0, 0, 0), WinterWallSolve::PageTexels);
 			for (int32 Texel = 0; Texel < WinterWallSolve::PageTexels && First + Texel < static_cast<int32>(From.size()); ++Texel)
 			{
 				const WinterWallSolve::FTexel& One = From[First + Texel];
-				Pixels[Texel] = FColor(One.Value, One.High, One.Low, 0);
+				Pixels[Texel] = FColor(One.Value, One.High, One.Low, One.Run);
 			}
 			const int32 Slot = FreeSlots.Pop(EAllowShrinking::No);
 			Entry.Slots.Add(Slot);
@@ -800,9 +851,9 @@ bool FWinterWallMap::Tick(float /*DeltaTime*/)
 
 	for (int32 Job = Jobs.Num() - 1; Job >= 0; --Job)
 	{
-		if (Jobs[Job].Result.IsCompleted())
+		if (Jobs[Job].Result.IsReady())
 		{
-			const TSharedPtr<FResult> Result = Jobs[Job].Result.GetResult();
+			const TSharedPtr<FResult> Result = Jobs[Job].Result.Get();
 			//not if left behind
 			const FIntPoint Tile = Jobs[Job].Tile;
 			if (FVector2D::Distance(MiddleOf(Tile), Middle) <= Range + KeepMargin)
@@ -823,6 +874,8 @@ bool FWinterWallMap::Tick(float /*DeltaTime*/)
 				}
 			}
 			Jobs.RemoveAtSwap(Job);
+			//one upload a frame
+			break;
 		}
 	}
 	LaunchJobs();

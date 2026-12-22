@@ -1,4 +1,5 @@
 #include "WinterSnow.h"
+#include "Algo/AnyOf.h"
 #include "WinterMoverSnow.h"
 #include "WinterRainMap.h"
 #include "Camera/PlayerCameraManager.h"
@@ -68,10 +69,6 @@ namespace
 	//camera distance to move box
 	constexpr double FollowStep = 100000.0;
 
-	//foliage
-	constexpr int32 FoliagePerFrame = 6;
-	constexpr double FoliageScanSeconds = 0.5;
-
 	//player check interval
 	constexpr double PlayerScanSeconds = 0.5;
 
@@ -89,7 +86,7 @@ namespace
 	const FName GroundPatternParameter(TEXT("GroundPatternTex"));
 	const FName GroundPatternNearParameter(TEXT("GroundPatternNearTex"));
 	const FName GroundHeatParameter(TEXT("GroundHeatTex"));
-	const TCHAR* const CollectionPath = WinterGame::ModCollection;
+	const TCHAR* const SnowCollectionPath = WinterGame::ModCollection;
 	constexpr float KeepTexturesResidentSeconds = 24.0f * 60.0f * 60.0f;
 
 	
@@ -160,7 +157,6 @@ namespace
 	constexpr int32 HelmetMarkBit = 128;
 	constexpr int32 CreatureMarkBit = 32;
 
-	constexpr int32 NaturalPerFrame = 3;
 	constexpr double NaturalScanSeconds = 0.5;
 	//time budget per frame
 	constexpr double NaturalBudget = 0.0004;
@@ -169,10 +165,22 @@ namespace
 	const FName SurfaceCopyParameter(TEXT("SurfaceCopy"));
 	const FName PlayerPassParameter(TEXT("PlayerPass"));
 
+	//looked up once per class
+	const FObjectPropertyBase* PartProperty(const UClass* Class, const TCHAR* Name)
+	{
+		static TMap<TPair<TObjectKey<UClass>, const void*>, const FObjectPropertyBase*> Found;
+		const TPair<TObjectKey<UClass>, const void*> Key(Class, Name);
+		if (const FObjectPropertyBase* const* Known = Found.Find(Key))
+		{
+			return *Known;
+		}
+		return Found.Add(Key, FindFProperty<FObjectPropertyBase>(Class, FName(Name)));
+	}
+
 	template <typename TComponent>
 	TComponent* PlayerPart(const AActor& Character, const TCHAR* Name)
 	{
-		const FObjectPropertyBase* Property = FindFProperty<FObjectPropertyBase>(Character.GetClass(), FName(Name));
+		const FObjectPropertyBase* Property = PartProperty(Character.GetClass(), Name);
 		return Property ? Cast<TComponent>(Property->GetObjectPropertyValue_InContainer(&Character)) : nullptr;
 	}
 
@@ -238,6 +246,7 @@ namespace
 
 FWinterSnowDecal::~FWinterSnowDecal()
 {
+	FWorldDelegates::LevelAddedToWorld.Remove(LevelHandle);
 	if (TickerHandle.IsValid())
 	{
 		FTSTicker::RemoveTicker(TickerHandle);
@@ -279,14 +288,22 @@ void FWinterSnowDecal::Start(UWorld& World, const FWinterSettings& Settings)
 	bSnowPlayers = Settings.bSnowPlayers;
 	bSnowCreatures = Settings.bSnowCreatures;
 	bPlaced = false;
-	NextScanTime = 0.0;
 	NextPlayerScan = 0.0;
 	ChangedPlayers.Reset();
 	ChangedCreatures.Reset();
 	PlayerSnow.Reset();
 	PlayerMarks.Reset();
 	CreatureMarks.Reset();
-	NaturalTags.Reset();
+	//tags kept from a pause, unless the list changed
+	if (!bPaused)
+	{
+		NaturalTags.Reset();
+	}
+	else if (FlatMask != FlatMaskOf(Settings) || !Settings.bFlatSnow)
+	{
+		RestoreNatural();
+	}
+	bPaused = false;
 	PendingNatural.Reset();
 	NaturalLevels.Reset();
 	NaturalFound.Reset();
@@ -298,17 +315,20 @@ void FWinterSnowDecal::Start(UWorld& World, const FWinterSettings& Settings)
 	MeshKinds.Reset();
 	PlainClasses.Reset();
 	FlatMask = FlatMaskOf(Settings);
-	NextFoliageCheck = 0.0;
-	FoliageActorCount = -1;
 	PlayerInstance.Reset();
 	PlayerName.Reset();
 	bFlatSnow = Settings.bFlatSnow;
-	FoliageIdleScans = 0;
 	PendingFoliage.Reset();
+	QueuedFoliage.Reset();
+	FWorldDelegates::LevelAddedToWorld.Remove(LevelHandle);
+	LevelHandle = FWorldDelegates::LevelAddedToWorld.AddRaw(this, &FWinterSnowDecal::OnLevelAdded);
+	PatchFoliageTypes();
+	QueueLoadedFoliage(World);
 	bRunning = true;
 	Written.Reset();
 	Collection.Reset();
 	MakePlayerMaterial(Settings);
+	MakeGlassMaterial(Settings);
 	UpdateSurfaceCopy();
 	ApplyTextures(bWantRealSnow);
 	WriteParameters(Settings);
@@ -407,6 +427,7 @@ void FWinterSnowDecal::Apply(const FWinterSettings& Settings)
 	}
 	bWantRealSnow = Settings.bRealSnowTexture;
 	MakePlayerMaterial(Settings);
+	MakeGlassMaterial(Settings);
 	ApplyTextures(bWantRealSnow);
 	WriteParameters(Settings);
 
@@ -425,8 +446,9 @@ void FWinterSnowDecal::Apply(const FWinterSettings& Settings)
 		if (!bFlatSnow)
 		{
 			RestoreMarks(CreatureMarks);
-			RestoreNatural();
 		}
+		//the walk starts over either way
+		RestoreNatural();
 		UpdateSurfaceCopy();
 		ApplyTextures(bWantRealSnow);
 		NextPlayerScan = 0.0;
@@ -453,17 +475,55 @@ void FWinterSnowDecal::Apply(const FWinterSettings& Settings)
 //stop + return to default
 void FWinterSnowDecal::Stop()
 {
+	Halt();
+	RestoreNatural();
+	bPaused = false;
+}
+
+//weather away: nothing runs, the tags stay for next time
+void FWinterSnowDecal::Pause()
+{
+	if (!bRunning)
+	{
+		return;
+	}
+	Halt();
+	//the next walk starts over
+	PendingNatural.Reset();
+	NaturalLevels.Reset();
+	NaturalFound.Reset();
+	NaturalDone.Reset();
+	NaturalLooks = 0;
+	NextNaturalScan = 0.0;
+	bPaused = true;
+}
+
+//the tags change nothing only while the sun matches
+void FWinterSnowDecal::KeepPaused(UWorld& World)
+{
+	const double Now = FPlatformTime::Seconds();
+	if (bPaused && !NaturalTags.IsEmpty() && Now >= NextSunCheck)
+	{
+		NextSunCheck = Now + 1.0;
+		EvenContactShadows(World);
+	}
+}
+
+void FWinterSnowDecal::Halt()
+{
 	if (TickerHandle.IsValid())
 	{
 		FTSTicker::RemoveTicker(TickerHandle);
 		TickerHandle.Reset();
 	}
 
+	FWorldDelegates::LevelAddedToWorld.Remove(LevelHandle);
+	LevelHandle.Reset();
 	PendingFoliage.Reset();
+	QueuedFoliage.Reset();
 	MoverSnow.Clear(GetParameters());
 	RestorePlayers();
 	RestoreCreatures();
-	RestoreNatural();
 
 	if (ADecalActor* DecalActor = Actor.Get())
 	{
@@ -477,6 +537,7 @@ void FWinterSnowDecal::Stop()
 	SurfaceCopy.Stop();
 	PlayerInstance.Reset();
 	PlayerName.Reset();
+	GlassInstance.Reset();
 	WorldPtr.Reset();
 	bRunning = false;
 	bTexturesSet = false;
@@ -487,7 +548,9 @@ void FWinterSnowDecal::Stop()
 //stop, world is going away
 void FWinterSnowDecal::Shutdown()
 {
+	bPaused = false;
 	PendingFoliage.Reset();
+	QueuedFoliage.Reset();
 	ChangedPlayers.Reset();
 	ChangedCreatures.Reset();
 	PlayerSnow.Reset();
@@ -594,67 +657,63 @@ bool FWinterSnowDecal::Tick(float DeltaTime)
 			ScanCreatures(*World);
 		}
 	}
+	//finds new foliage, and with flat snow the plain snow things
+	if (!NaturalLevels.IsEmpty())
+	{
+		StepNaturalScan();
+	}
+	else if (PlayerNow >= NextNaturalScan)
+	{
+		StartNaturalScan(*World, Location);
+	}
+
 	if (bFlatSnow)
 	{
-		if (!NaturalLevels.IsEmpty())
-		{
-			StepNaturalScan();
-		}
-		else if (PlayerNow >= NextNaturalScan)
-		{
-			StartNaturalScan(*World, Location);
-		}
-
 		//follow render size
 		if (SurfaceCopy.Tick())
 		{
 			bTexturesSet = false;
 			ApplyTextures(bWantRealSnow);
 		}
-		if (!NaturalTags.IsEmpty() && PlayerNow >= NextSunCheck)
+		if (PlayerNow >= NextSunCheck)
 		{
 			NextSunCheck = PlayerNow + 1.0;
 			EvenContactShadows(*World);
 		}
 	}
 
-	//foliage scan, less often when idle
-	const double Now = FPlatformTime::Seconds();
-	if (Now >= NextFoliageCheck)
+	if (bSortFoliage)
 	{
-		NextFoliageCheck = Now + 0.25;
-		int32 FoliageActors = 0;
-		ForEachObjectOfClass(AInstancedFoliageActor::StaticClass(), [&FoliageActors](UObject*) { ++FoliageActors; }, true);
-		if (FoliageActors != FoliageActorCount)
-		{
-			FoliageActorCount = FoliageActors;
-			FoliageIdleScans = 0;
-			NextScanTime = 0.0;
-		}
+		bSortFoliage = false;
+		SortFoliage(Location);
 	}
-	if (Now >= NextScanTime)
+	while (!PendingFoliage.IsEmpty() && WinterAskFrame(EWinterWork::Foliage, WinterShare::Foliage))
 	{
-		const int32 TypesPatched = PatchFoliageTypes();
-		ScanFoliage(*World, Location);
-		FoliageIdleScans = (TypesPatched == 0 && PendingFoliage.IsEmpty()) ? FoliageIdleScans + 1 : 0;
-		NextScanTime = Now + FoliageScanSeconds * double(1 << FMath::Min(FoliageIdleScans / 6, 3));
-	}
-	for (int32 Count = 0; Count < FoliagePerFrame && !PendingFoliage.IsEmpty(); ++Count)
-	{
-		UFoliageInstancedStaticMeshComponent* Component = PendingFoliage.Pop(EAllowShrinking::No).Get();
+		TWeakObjectPtr<UFoliageInstancedStaticMeshComponent> Weak = PendingFoliage.Pop(EAllowShrinking::No);
+		QueuedFoliage.Remove(Weak);
+		UFoliageInstancedStaticMeshComponent* Component = Weak.Get();
 		if (Component && IsValid(Component) && Component->IsRegistered() && !Component->bReceivesDecals)
 		{
+			//plain snow tag first, so one rebuild covers both
+			const UStaticMesh* Mesh = Component->GetStaticMesh();
+			if (bFlatSnow && Mesh && !KeepsFlat(KindOfMesh(Mesh)) && !NaturalTags.Contains(Component))
+			{
+				NaturalTags.Add(Component, Component->bCastContactShadow);
+				Component->bCastContactShadow = false;
+			}
 			Component->SetReceivesDecals(true);   //rebuilds the proxy
+			WinterUseFrame(WinterShare::Foliage);
 		}
 	}
 
 	//the plain snow's tag, a few per frame
-	for (int32 Count = 0; Count < NaturalPerFrame && !PendingNatural.IsEmpty(); ++Count)
+	while (!PendingNatural.IsEmpty() && WinterAskFrame(EWinterWork::Natural, WinterShare::NaturalTag))
 	{
 		UPrimitiveComponent* Component = PendingNatural.Pop(EAllowShrinking::No).Get();
-		if (bFlatSnow && Component && IsValid(Component) && Component->IsRegistered())
+		if (bFlatSnow && Component && IsValid(Component) && Component->IsRegistered() && !NaturalTags.Contains(Component))
 		{
 			TagNatural(NaturalTags, *Component);
+			WinterUseFrame(WinterShare::NaturalTag);
 		}
 	}
 	return true;
@@ -686,10 +745,10 @@ UMaterialParameterCollectionInstance* FWinterSnowDecal::GetParameters()
 	UMaterialParameterCollection* Asset = Collection.Get();
 	if (!Asset)
 	{
-		Asset = LoadObject<UMaterialParameterCollection>(nullptr, CollectionPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
+		Asset = LoadObject<UMaterialParameterCollection>(nullptr, SnowCollectionPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
 		if (!Asset)
 		{
-			UE_LOG(LogWinterFactory, Warning, TEXT("Material parameter collection '%s' could not be loaded: the snow's settings have no effect"), CollectionPath);
+			UE_LOG(LogWinterFactory, Warning, TEXT("Material parameter collection '%s' could not be loaded: the snow's settings have no effect"), SnowCollectionPath);
 			return nullptr;
 		}
 		Collection = Asset;
@@ -720,7 +779,7 @@ void FWinterSnowDecal::ApplyTextures(const bool bWantReal)
 	{
 		return;
 	}
-	UMaterialInstanceDynamic* const Materials[] = { Instance.Get(), PlayerInstance.Get() };
+	UMaterialInstanceDynamic* const Materials[] = { Instance.Get(), PlayerInstance.Get(), GlassInstance.Get() };
 
 	//feature maps, else placeholder
 	if (!bTexturesSet)
@@ -800,37 +859,70 @@ int32 FWinterSnowDecal::PatchFoliageTypes()
 	return Patched;
 }
 
-//queue loaded foliage, nearest last
-void FWinterSnowDecal::ScanFoliage(UWorld& World, const FVector& CameraLocation)
+//this actor's foliage that takes no snow yet
+void FWinterSnowDecal::QueueFoliage(const AActor& Owner)
 {
-	PendingFoliage.Reset();
-
-	struct FCandidate
+	TInlineComponentArray<UFoliageInstancedStaticMeshComponent*> Foliage;
+	Owner.GetComponents(Foliage);
+	for (UFoliageInstancedStaticMeshComponent* Component : Foliage)
 	{
-		TWeakObjectPtr<UFoliageInstancedStaticMeshComponent> Component;
-		double DistanceSquared;
-	};
-	TArray<FCandidate> Candidates;
+		if (Component && IsValid(Component) && Component->IsRegistered() && !Component->bReceivesDecals)
+		{
+			bool bQueued = false;
+			QueuedFoliage.Add(Component, &bQueued);
+			if (!bQueued)
+			{
+				PendingFoliage.Add(Component);
+			}
+		}
+	}
+}
 
-	ForEachObjectOfClass(UFoliageInstancedStaticMeshComponent::StaticClass(), [&](UObject* Object)
+void FWinterSnowDecal::QueueLoadedFoliage(UWorld& World)
+{
+	ForEachObjectOfClass(AInstancedFoliageActor::StaticClass(), [this, &World](UObject* Object)
 	{
-		UFoliageInstancedStaticMeshComponent* Component = Cast<UFoliageInstancedStaticMeshComponent>(Object);
-		if (!Component || !IsValid(Component) || Component->GetWorld() != &World || !Component->IsRegistered())
+		const AActor* Owner = Cast<AActor>(Object);
+		if (Owner && IsValid(Owner) && Owner->GetWorld() == &World)
 		{
-			return;
+			QueueFoliage(*Owner);
 		}
-		if (Component->bReceivesDecals)
-		{
-			return;
-		}
-		Candidates.Add({ Component, FVector::DistSquared(Component->Bounds.Origin, CameraLocation) });
 	}, true);
+	bSortFoliage = true;
+}
 
-	Candidates.Sort([](const FCandidate& A, const FCandidate& B) { return A.DistanceSquared > B.DistanceSquared; });
-	PendingFoliage.Reserve(Candidates.Num());
-	for (const FCandidate& Candidate : Candidates)
+void FWinterSnowDecal::SortFoliage(const FVector& From)
+{
+	TArray<TPair<double, TWeakObjectPtr<UFoliageInstancedStaticMeshComponent>>> Sorted;
+	Sorted.Reserve(PendingFoliage.Num());
+	for (const TWeakObjectPtr<UFoliageInstancedStaticMeshComponent>& Weak : PendingFoliage)
 	{
-		PendingFoliage.Add(Candidate.Component);
+		const UFoliageInstancedStaticMeshComponent* Component = Weak.Get();
+		const double Distance = Component ? FVector::DistSquared(Component->Bounds.Origin, From) : 0.0;
+		Sorted.Add({ Distance, Weak });
+	}
+	Sorted.Sort([](const TPair<double, TWeakObjectPtr<UFoliageInstancedStaticMeshComponent>>& A, const TPair<double, TWeakObjectPtr<UFoliageInstancedStaticMeshComponent>>& B) { return A.Key > B.Key; });
+	PendingFoliage.Reset();
+	for (const TPair<double, TWeakObjectPtr<UFoliageInstancedStaticMeshComponent>>& Pair : Sorted)
+	{
+		PendingFoliage.Add(Pair.Value);
+	}
+}
+
+//streamed in foliage does not wait for the walk
+void FWinterSnowDecal::OnLevelAdded(ULevel* Level, UWorld* World)
+{
+	if (!bRunning || !Level || World != WorldPtr.Get())
+	{
+		return;
+	}
+	PatchFoliageTypes();
+	for (const AActor* Owner : Level->Actors)
+	{
+		if (Owner && IsValid(Owner) && Owner->IsA<AInstancedFoliageActor>())
+		{
+			QueueFoliage(*Owner);
+		}
 	}
 }
 
@@ -853,10 +945,8 @@ void FWinterSnowDecal::ScanPlayers(UWorld& World)
 		}
 	}
 	
-	//vehicles
-	ForEachObjectOfClass(AFGCharacterPlayer::StaticClass(), [this, &World](UObject* Object)
+	const auto ProcessPlayer = [this, &World](AFGCharacterPlayer* Character)
 	{
-		AFGCharacterPlayer* Character = Cast<AFGCharacterPlayer>(Object);
 		if (!Character || !IsValid(Character) || Character->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) || Character->GetWorld() != &World)
 		{
 			return;
@@ -903,7 +993,22 @@ void FWinterSnowDecal::ScanPlayers(UWorld& World)
 			const float Size = static_cast<float>(Bounds.BoxExtent.GetMax());
 			PlaceSpot(*Character, HeadSpot, *Helmet, NAME_None, Bounds.Origin, Size * HeadRadiusFactor, Size);
 		}
-	}, true);
+	};
+
+	if (ActorCache)
+	{
+		for (const TWeakObjectPtr<AFGCharacterPlayer>& Weak : ActorCache->GetPlayers())
+		{
+			ProcessPlayer(Weak.Get());
+		}
+	}
+	else
+	{
+		ForEachObjectOfClass(AFGCharacterPlayer::StaticClass(), [&ProcessPlayer](UObject* Object)
+		{
+			ProcessPlayer(Cast<AFGCharacterPlayer>(Object));
+		}, true);
+	}
 }
 
 //add stencil mark
@@ -1016,6 +1121,29 @@ void FWinterSnowDecal::RemovePlayerSnow(FPlayerSnow& Snow)
 }
 
 //player material
+void FWinterSnowDecal::MakeGlassMaterial(const FWinterSettings& Settings)
+{
+	UWorld* World = WorldPtr.Get();
+	if (!World || !Settings.bGlassSnow)
+	{
+		GlassInstance.Reset();
+		return;
+	}
+	if (GlassInstance.IsValid())
+	{
+		return;
+	}
+	UMaterialInterface* Base = LoadObject<UMaterialInterface>(nullptr, WinterGame::ModGlassSnowMaterial, nullptr, LOAD_NoWarn | LOAD_Quiet);
+	if (!Base)
+	{
+		UE_LOG(LogWinterFactory, Warning, TEXT("Glass snow: the material '%s' could not be loaded"), WinterGame::ModGlassSnowMaterial);
+		return;
+	}
+	GlassInstance.Reset(UMaterialInstanceDynamic::Create(Base, World));
+	bTexturesSet = false;
+	bRealSnowSet = false;
+}
+
 void FWinterSnowDecal::MakePlayerMaterial(const FWinterSettings& Settings)
 {
 	UWorld* World = WorldPtr.Get();
@@ -1059,9 +1187,8 @@ void FWinterSnowDecal::ScanCreatures(UWorld& World)
 			It.RemoveCurrent();
 		}
 	}
-	ForEachObjectOfClass(AFGCreature::StaticClass(), [this, &World](UObject* Object)
+	const auto ProcessCreature = [this, &World](AFGCreature* Creature)
 	{
-		AFGCreature* Creature = Cast<AFGCreature>(Object);
 		if (!Creature || !IsValid(Creature) || Creature->GetWorld() != &World)
 		{
 			return;
@@ -1076,7 +1203,7 @@ void FWinterSnowDecal::ScanCreatures(UWorld& World)
 		TArray<AActor*> Actors;
 		Actors.Add(Creature);
 		Creature->GetAttachedActors(Actors, false, true);
-		TArray<UMeshComponent*> Meshes;
+		TInlineComponentArray<UMeshComponent*> Meshes;
 		for (AActor* Owner : Actors)
 		{
 			Meshes.Reset();
@@ -1089,7 +1216,22 @@ void FWinterSnowDecal::ScanCreatures(UWorld& World)
 				}
 			}
 		}
-	}, true);
+	};
+
+	if (ActorCache)
+	{
+		for (const TWeakObjectPtr<AFGCreature>& Weak : ActorCache->GetCreatures())
+		{
+			ProcessCreature(Weak.Get());
+		}
+	}
+	else
+	{
+		ForEachObjectOfClass(AFGCreature::StaticClass(), [&ProcessCreature](UObject* Object)
+		{
+			ProcessCreature(Cast<AFGCreature>(Object));
+		}, true);
+	}
 }
 
 //return to default
@@ -1109,10 +1251,23 @@ void FWinterSnowDecal::StartNaturalScan(UWorld& World, const FVector& CameraLoca
 			It.RemoveCurrent();
 		}
 	}
-	HLODClass = FindObject<UClass>(nullptr, WinterGame::HLODActorClass);
-	LandscapeActorClass = FindObject<UClass>(nullptr, WinterGame::LandscapeActorClass);
-	LandscapeComponentClass = FindObject<UClass>(nullptr, WinterGame::LandscapeComponentClass);
-	EdibleClass = FindObject<UClass>(nullptr, WinterGame::EdibleClass);
+	PatchFoliageTypes();
+	if (!HLODClass.IsValid())
+	{
+		HLODClass = FindObject<UClass>(nullptr, WinterGame::HLODActorClass);
+	}
+	if (!LandscapeActorClass.IsValid())
+	{
+		LandscapeActorClass = FindObject<UClass>(nullptr, WinterGame::LandscapeActorClass);
+	}
+	if (!LandscapeComponentClass.IsValid())
+	{
+		LandscapeComponentClass = FindObject<UClass>(nullptr, WinterGame::LandscapeComponentClass);
+	}
+	if (!EdibleClass.IsValid())
+	{
+		EdibleClass = FindObject<UClass>(nullptr, WinterGame::EdibleClass);
+	}
 	NaturalFrom = CameraLocation;
 	NaturalFound.Reset();
 	NaturalLevels.Reset();
@@ -1166,32 +1321,43 @@ void FWinterSnowDecal::StepNaturalScan()
 	}
 }
 
+EFlatKind FWinterSnowDecal::KindOfMesh(const UStaticMesh* Mesh)
+{
+	if (const EFlatKind* Known = MeshKinds.Find(Mesh))
+	{
+		return *Known;
+	}
+	const FString MeshPath = Mesh->GetPathName();
+	const auto Has = [&MeshPath](std::initializer_list<const TCHAR*> Words)
+	{
+		return Algo::AnyOf(Words, [&MeshPath](const TCHAR* Word) { return MeshPath.Contains(Word, ESearchCase::IgnoreCase); });
+	};
+	//the game's names; leafy shrubs mostly have no "bush" in theirs
+	const EFlatKind Kind = MeshPath.StartsWith(WinterGame::RockMeshFolder) || Has({ TEXT("Rock"), TEXT("Stalag"), TEXT("Stalact"), TEXT("Cave_Wall"), TEXT("Cave_Pillar"), TEXT("CaveFloor"), TEXT("CaveCeiling"), TEXT("Hotspring") }) ? EFlatKind::Rocks
+		: Has({ TEXT("Tree"), TEXT("Trunk") }) ? EFlatKind::Trees
+		: Has({ TEXT("Bush"), TEXT("Oleander"), TEXT("Ficus"), TEXT("Philodendron"), TEXT("Ceriman"), TEXT("Alocasia"), TEXT("BigLeaf"), TEXT("Fern") }) ? EFlatKind::Bushes
+		: Has({ TEXT("Grass") }) ? EFlatKind::Grass
+		: EFlatKind::Plants;
+	MeshKinds.Add(Mesh, Kind);
+	return Kind;
+}
+
 //what of one actor gets the plain snow
 void FWinterSnowDecal::LookAtNatural(AActor& Owner)
 {
+	//any actor can carry foliage
+	QueueFoliage(Owner);
+	if (!bFlatSnow)
+	{
+		return;
+	}
+
 	const auto Want = [this](UPrimitiveComponent* Component)
 	{
 		if (Component && IsValid(Component) && Component->IsRegistered() && !NaturalTags.Contains(Component))
 		{
 			NaturalFound.Add({ Component, Component->Bounds.ComputeSquaredDistanceFromBoxToPoint(NaturalFrom) });
 		}
-	};
-	//by mesh
-	const auto KindOfMesh = [this](const UStaticMesh* Mesh)
-	{
-		if (const EFlatKind* Known = MeshKinds.Find(Mesh))
-		{
-			return *Known;
-		}
-		const FString MeshPath = Mesh->GetPathName();
-		const auto Has = [&MeshPath](const TCHAR* Word) { return MeshPath.Contains(Word, ESearchCase::IgnoreCase); };
-		const EFlatKind Kind = MeshPath.StartsWith(WinterGame::RockMeshFolder) ? EFlatKind::Rocks
-			: (Has(TEXT("/Trees/")) || Has(TEXT("Tree")) || Has(TEXT("Trunk"))) ? EFlatKind::Trees
-			: Has(TEXT("Bush")) ? EFlatKind::Bushes
-			: Has(TEXT("Grass")) ? EFlatKind::Grass
-			: EFlatKind::Plants;
-		MeshKinds.Add(Mesh, Kind);
-		return Kind;
 	};
 	const auto WantFoliage = [&](UFoliageInstancedStaticMeshComponent* Component)
 	{
@@ -1252,18 +1418,39 @@ void FWinterSnowDecal::LookAtNatural(AActor& Owner)
 		return;
 	}
 
-	//landscape
-	if (!KeepsFlat(EFlatKind::Terrain) && LandscapeActorClass.IsValid() && LandscapeComponentClass.IsValid() && Class->IsChildOf(LandscapeActorClass.Get()))
+	//landscape, and the grass it grows
+	if (LandscapeActorClass.IsValid() && LandscapeComponentClass.IsValid() && Class->IsChildOf(LandscapeActorClass.Get()))
 	{
 		TInlineComponentArray<UPrimitiveComponent*> Parts;
 		Owner.GetComponents(Parts);
 		for (UPrimitiveComponent* Part : Parts)
 		{
-			if (Part && Part->IsA(LandscapeComponentClass.Get()))
+			if (!Part)
+			{
+				continue;
+			}
+			EFlatKind Kind = EFlatKind::Terrain;
+			if (const UInstancedStaticMeshComponent* Grown = Cast<UInstancedStaticMeshComponent>(Part))
+			{
+				const UStaticMesh* Mesh = Grown->GetStaticMesh();
+				if (!Mesh || !Grown->bReceivesDecals)
+				{
+					continue;
+				}
+				//small things the ground grows count as grass
+				Kind = KindOfMesh(Mesh);
+				Kind = Kind == EFlatKind::Plants ? EFlatKind::Grass : Kind;
+			}
+			else if (!Part->IsA(LandscapeComponentClass.Get()) && !(Part->IsA<UMeshComponent>() && Part->bReceivesDecals))
+			{
+				continue;
+			}
+			if (!KeepsFlat(Kind))
 			{
 				Want(Part);
 			}
 		}
+		return;
 	}
 
 	//props, nodes, rocks
@@ -1288,15 +1475,21 @@ void FWinterSnowDecal::LookAtNatural(AActor& Owner)
 	}
 	else if (EdibleClass.IsValid() && Owner.IsA(EdibleClass.Get()))
 	{
-		Kind = EFlatKind::Plants;
+		//berry and nut bushes are bushes
+		Kind = Class->GetName().Contains(TEXT("Bush")) ? EFlatKind::Bushes : EFlatKind::Plants;
 	}
 	else if (const AStaticMeshActor* Single = Cast<AStaticMeshActor>(&Owner))
 	{
 		const UStaticMeshComponent* Component = Single->GetStaticMeshComponent();
 		const UStaticMesh* Mesh = Component ? Component->GetStaticMesh() : nullptr;
-		if (Mesh && KindOfMesh(Mesh) == EFlatKind::Rocks)
+		if (Mesh)
 		{
-			Kind = EFlatKind::Rocks;
+			//a placed plant is a plant, any other placed thing is "other"
+			const EFlatKind Found = KindOfMesh(Mesh);
+			if (Found != EFlatKind::Plants || Mesh->GetPathName().Contains(TEXT("/Foliage/")))
+			{
+				Kind = Found;
+			}
 		}
 	}
 	WantMeshes(!KeepsFlat(Kind));
@@ -1329,8 +1522,10 @@ void FWinterSnowDecal::FinishNaturalScan()
 	}
 	NaturalFound.Reset();
 
+	SortFoliage(NaturalFrom);
+
 	//back off when idle
-	NaturalIdleScans = PendingNatural.IsEmpty() ? NaturalIdleScans + 1 : 0;
+	NaturalIdleScans = PendingNatural.IsEmpty() && PendingFoliage.IsEmpty() ? NaturalIdleScans + 1 : 0;
 	NextNaturalScan = FPlatformTime::Seconds() + NaturalScanSeconds * double(1 << FMath::Min(NaturalIdleScans / 6, 2));
 }
 
@@ -1443,6 +1638,8 @@ namespace
 	constexpr double UploadSeconds = 0.2;
 	constexpr double ScanSeconds = 2.0;
 	constexpr double HeatSeconds = 1.0;
+	//time per tick for looking at machines
+	constexpr double MachineBudget = 0.0003;
 
 }
 
@@ -1563,6 +1760,7 @@ void FWinterGroundMap::Start(UWorld& World, const FWinterSettings& Settings)
 			UE_LOG(LogWinterFactory, Warning, TEXT("Ground map: the warmth texture could not be made, no melting"));
 		}
 		Machines.Reset();
+		ForgetMachines();
 		bHeatSettled = false;
 		NextScan = 0.0;
 		LastHeat = FPlatformTime::Seconds();
@@ -1593,6 +1791,7 @@ void FWinterGroundMap::Stop()
 	PushParameters(true);
 
 	Machines.Reset();
+	ForgetMachines();
 	WorldPtr.Reset();
 	Collection.Reset();
 	bRunning = false;
@@ -1625,10 +1824,14 @@ bool FWinterGroundMap::Tick(float /*DeltaTime*/)
 
 	if (bWarmMachines)
 	{
-		if (Now >= NextScan)
+		if (!bScanning && Now >= NextScan)
 		{
 			NextScan = Now + ScanSeconds;
-			ScanMachines(*World, CameraCm);
+			StartMachineScan(CameraCm);
+		}
+		if (bScanning)
+		{
+			StepMachineScan(*World);
 		}
 		if (Now >= NextHeat)
 		{
@@ -1696,12 +1899,12 @@ void FWinterGroundMap::PushParameters(const bool bForce)
 	}
 }
 
-//find machines
-void FWinterGroundMap::ScanMachines(UWorld& World, const FVector2D& CameraCm)
+//only the pointers at once, the looking is spread
+void FWinterGroundMap::StartMachineScan(const FVector2D& CameraCm)
 {
-	const float Reach = Heat.SizeCm() * 0.5f + GeneratorMarginCm + 2000.0f;
-
-	TMap<const AFGBuildableFactory*, int32> Known;
+	ForgetMachines();
+	ScanFrom = CameraCm;
+	bScanning = true;
 	Known.Reserve(Machines.Num());
 	for (int32 Index = 0; Index < Machines.Num(); ++Index)
 	{
@@ -1710,28 +1913,48 @@ void FWinterGroundMap::ScanMachines(UWorld& World, const FVector2D& CameraCm)
 			Known.Add(Actor, Index);
 		}
 	}
-
-	TArray<FMachine> Fresh;
-	Fresh.Reserve(Machines.Num());
-	//redraw only on change
-	bool bSame = true;
-
-	ForEachObjectOfClass(AFGBuildableFactory::StaticClass(), [&](UObject* Object)
+	if (ActorCache)
 	{
-		AFGBuildableFactory* Factory = Cast<AFGBuildableFactory>(Object);
+		const TArray<TWeakObjectPtr<AFGBuildableFactory>>& CachedFactories = ActorCache->GetFactories();
+		Unlooked.Reserve(CachedFactories.Num());
+		for (const TWeakObjectPtr<AFGBuildableFactory>& Weak : CachedFactories)
+		{
+			if (AFGBuildableFactory* Factory = Weak.Get())
+			{
+				Unlooked.Add(Factory);
+			}
+		}
+	}
+	else
+	{
+		ForEachObjectOfClass(AFGBuildableFactory::StaticClass(), [this](UObject* Object)
+		{
+			Unlooked.Add(static_cast<AFGBuildableFactory*>(Object));
+		}, true);
+	}
+}
+
+void FWinterGroundMap::StepMachineScan(UWorld& World)
+{
+	const float Reach = Heat.SizeCm() * 0.5f + GeneratorMarginCm + 2000.0f;
+	const double Begun = FPlatformTime::Seconds();
+
+	while (!Unlooked.IsEmpty() && FPlatformTime::Seconds() - Begun < MachineBudget)
+	{
+		AFGBuildableFactory* Factory = Unlooked.Pop(EAllowShrinking::No).Get();
 		if (!Factory || !IsValid(Factory) || Factory->HasAnyFlags(RF_ClassDefaultObject | RF_ArchetypeObject) || Factory->GetWorld() != &World)
 		{
-			return;
+			continue;
 		}
 		const bool bGenerator = Factory->IsA<AFGBuildableGenerator>();
 		if (!bGenerator && !Factory->IsA<AFGBuildableManufacturer>())
 		{
-			return;
+			continue;
 		}
 		const FVector Location = Factory->GetActorLocation();
-		if (FMath::Abs(Location.X - CameraCm.X) > Reach || FMath::Abs(Location.Y - CameraCm.Y) > Reach)
+		if (FMath::Abs(Location.X - ScanFrom.X) > Reach || FMath::Abs(Location.Y - ScanFrom.Y) > Reach)
 		{
-			return;
+			continue;
 		}
 
 		const bool bProducing = Factory->IsProducing();
@@ -1740,31 +1963,58 @@ void FWinterGroundMap::ScanMachines(UWorld& World, const FVector2D& CameraCm)
 		//keep only working or still warm
 		if (!bProducing && (!Old || Machines[*Old].Heat < 0.005f))
 		{
-			return;
+			continue;
 		}
 
-		FMachine Machine;
+		FFound Entry;
 		if (Old)
 		{
-			Machine = Machines[*Old];
+			Entry.Machine = Machines[*Old];
+			Entry.Old = *Old;
 		}
 		else
 		{
 			FVector Origin;
 			FVector Extent;
 			Factory->GetActorBounds(/*bOnlyCollidingComponents=*/true, Origin, Extent);
-			Machine.Actor = Factory;
-			Machine.Center = FVector2D(Origin.X, Origin.Y);
-			Machine.Extent = FVector2D(Extent.X, Extent.Y);
-			Machine.MarginCm = bGenerator ? GeneratorMarginCm : ManufacturerMarginCm;
+			Entry.Machine.Actor = Factory;
+			Entry.Machine.Center = FVector2D(Origin.X, Origin.Y);
+			Entry.Machine.Extent = FVector2D(Extent.X, Extent.Y);
+			Entry.Machine.MarginCm = bGenerator ? GeneratorMarginCm : ManufacturerMarginCm;
 		}
-		bSame &= Old && Machine.bProducing == bProducing;
-		Machine.bProducing = bProducing;
-		Fresh.Add(Machine);
-	}, true);
+		//redraw only on change
+		bSameMachines &= Old && Entry.Machine.bProducing == bProducing;
+		Entry.Machine.bProducing = bProducing;
+		Found.Add(Entry);
+	}
+	if (!Unlooked.IsEmpty())
+	{
+		return;
+	}
 
-	bHeatSettled &= bSame && Fresh.Num() == Machines.Num();
+	TArray<FMachine> Fresh;
+	Fresh.Reserve(Found.Num());
+	for (FFound& Entry : Found)
+	{
+		//warmth moved on while looking
+		if (Machines.IsValidIndex(Entry.Old))
+		{
+			Entry.Machine.Heat = Machines[Entry.Old].Heat;
+		}
+		Fresh.Add(Entry.Machine);
+	}
+	bHeatSettled &= bSameMachines && Fresh.Num() == Machines.Num();
 	Machines = MoveTemp(Fresh);
+	ForgetMachines();
+}
+
+void FWinterGroundMap::ForgetMachines()
+{
+	Unlooked.Reset();
+	Found.Reset();
+	Known.Reset();
+	bScanning = false;
+	bSameMachines = true;
 }
 
 //warm + cool ground
@@ -2092,6 +2342,9 @@ bool FWinterImprints::EnsureResources(UWorld& World)
 	{
 		return false;
 	}
+	StampMaterial->EnsureIsComplete();
+	CopyMaterial->EnsureIsComplete();
+	FarMaterial->EnsureIsComplete();
 
 	//camera actor
 	FActorSpawnParameters Parameters;
@@ -2127,6 +2380,8 @@ bool FWinterImprints::EnsureResources(UWorld& World)
 
 	//everything else off
 	WinterSwitchOff(*Component, WinterCamera::DepthOff);
+	//coarser LODs for the 256px imprint depth capture (avoids capturing 87k-tri LOD0 meshes)
+	Component->LODDistanceFactor = 4.0f;
 	Component->AttachToComponent(Root, FAttachmentTransformRules::KeepWorldTransform);
 	Component->RegisterComponent();
 	Capture = Component;
@@ -2206,7 +2461,8 @@ bool FWinterImprints::Tick(float /*DeltaTime*/)
 	}
 
 	//take picture
-	if (!Movers.IsEmpty() && Seconds - LastStamp >= (bMoved ? ImprintSeconds : ImprintStillSeconds))
+	if (!Movers.IsEmpty() && Seconds - LastStamp >= (bMoved ? ImprintSeconds : ImprintStillSeconds)
+		&& WinterTakeFrame(EWinterWork::Footprints, WinterShare::Picture))
 	{
 		LastStamp = Seconds;
 		Stamp(*World, Around, Now);
@@ -2222,9 +2478,11 @@ bool FWinterImprints::Tick(float /*DeltaTime*/)
 	}
 
 	//far map
-	if (bStamped && Seconds >= NextFar)
+	//nothing new and still in place: the far map stays as it is
+	if (bStamped && Seconds >= NextFar && (bFarStale || FarNeedsMove(Around)) && WinterTakeFrame(EWinterWork::Footprints, WinterShare::FarFootprints))
 	{
 		NextFar = Seconds + ImprintFarSeconds;
+		bFarStale = false;
 		UpdateFar(*World, Around, Now);
 		NextPush = 0.0;
 	}
@@ -2292,32 +2550,33 @@ void FWinterImprints::FindMovers(UWorld& World, const FVector& Around)
 		}
 	};
 
+	const auto AddActorMeshes = [&](AActor* Actor)
+	{
+		if (!Near(Actor))
+		{
+			return;
+		}
+		TInlineComponentArray<UMeshComponent*> Meshes;
+		Actor->GetComponents<UMeshComponent>(Meshes);
+		for (UMeshComponent* Mesh : Meshes)
+		{
+			if (Mesh && Mesh->IsVisible())
+			{
+				Add(Actor, Mesh);
+			}
+		}
+	};
+
 	const auto AddAll = [&](UClass* Class)
 	{
 		ForEachObjectOfClass(Class, [&](UObject* Object)
 		{
-			AActor* Actor = Cast<AActor>(Object);
-			if (!Near(Actor))
-			{
-				return;
-			}
-			TArray<UMeshComponent*> Meshes;
-			Actor->GetComponents<UMeshComponent>(Meshes);
-			for (UMeshComponent* Mesh : Meshes)
-			{
-				if (Mesh && Mesh->IsVisible())
-				{
-					Add(Actor, Mesh);
-				}
-			}
+			AddActorMeshes(Cast<AActor>(Object));
 		}, true);
 	};
 
-
-	//players, first person needs the leg copy
-	ForEachObjectOfClass(AFGCharacterPlayer::StaticClass(), [&](UObject* Object)
+	const auto ConsiderPlayer = [&](AFGCharacterPlayer* Character)
 	{
-		AFGCharacterPlayer* Character = Cast<AFGCharacterPlayer>(Object);
 		if (Near(Character))
 		{
 			if (USkeletalMeshComponent* Body = PlayerPart<USkeletalMeshComponent>(*Character, WinterGame::PlayerBodyProperty))
@@ -2332,12 +2591,38 @@ void FWinterImprints::FindMovers(UWorld& World, const FVector& Around)
 				}
 			}
 		}
-	}, true);
+	};
 
-	//creatures, vehicles, items
-	AddAll(AFGCreature::StaticClass());
-	AddAll(AFGVehicle::StaticClass());
-	AddAll(AFGItemPickup::StaticClass());
+	//players, first person needs the leg copy; creatures, vehicles, items
+	if (ActorCache)
+	{
+		for (const TWeakObjectPtr<AFGCharacterPlayer>& Weak : ActorCache->GetPlayers())
+		{
+			ConsiderPlayer(Weak.Get());
+		}
+		for (const TWeakObjectPtr<AFGCreature>& Weak : ActorCache->GetCreatures())
+		{
+			AddActorMeshes(Weak.Get());
+		}
+		for (const TWeakObjectPtr<AFGVehicle>& Weak : ActorCache->GetVehicles())
+		{
+			AddActorMeshes(Weak.Get());
+		}
+		for (const TWeakObjectPtr<AFGItemPickup>& Weak : ActorCache->GetItemPickups())
+		{
+			AddActorMeshes(Weak.Get());
+		}
+	}
+	else
+	{
+		ForEachObjectOfClass(AFGCharacterPlayer::StaticClass(), [&](UObject* Object)
+		{
+			ConsiderPlayer(Cast<AFGCharacterPlayer>(Object));
+		}, true);
+		AddAll(AFGCreature::StaticClass());
+		AddAll(AFGVehicle::StaticClass());
+		AddAll(AFGItemPickup::StaticClass());
+	}
 }
 
 //copy that only the capture sees
@@ -2511,18 +2796,34 @@ void FWinterImprints::Stamp(UWorld& World, const FVector& Around, const float No
 	Component->CustomProjectionMatrix = FReversedZOrthoMatrix(PictureCm * 0.5f, PictureCm * 0.5f, 1.0f / ImprintDepthCm, 0.0f);
 	Component->SetWorldLocationAndRotation(FVector(Corner.X + FromY * ImprintCellCm + PictureCm * 0.5f, Corner.Y + FromX * ImprintCellCm + PictureCm * 0.5f, CameraZ), FRotator(90.0, 0.0, 0.0));
 
-	//picture without sliding players
-	const auto AllShown = Component->ShowOnlyComponents;
+	//picture without sliding players (skip ShowOnlyComponents copy unless a mover is sliding)
+	bool bAnySliding = false;
 	for (const FMover& Mover : Movers)
 	{
 		if (Mover.bSliding)
 		{
-			const AActor* Slider = Mover.Actor.Get();
-			Component->ShowOnlyComponents.RemoveAll([Slider](const TWeakObjectPtr<UPrimitiveComponent>& Shown) { return Shown.IsValid() && Shown->GetOwner() == Slider; });
+			bAnySliding = true;
+			break;
 		}
 	}
-	Component->CaptureScene();
-	Component->ShowOnlyComponents = AllShown;
+	if (bAnySliding)
+	{
+		const auto AllShown = Component->ShowOnlyComponents;
+		for (const FMover& Mover : Movers)
+		{
+			if (Mover.bSliding)
+			{
+				const AActor* Slider = Mover.Actor.Get();
+				Component->ShowOnlyComponents.RemoveAll([Slider](const TWeakObjectPtr<UPrimitiveComponent>& Shown) { return Shown.IsValid() && Shown->GetOwner() == Slider; });
+			}
+		}
+		Component->CaptureScene();
+		Component->ShowOnlyComponents = AllShown;
+	}
+	else
+	{
+		Component->CaptureScene();
+	}
 
 	//slide strokes
 	static const TNumberedNames<ImprintSlideParts> SlideA(TEXT("SlideA")), SlideB(TEXT("SlideB")), SlideC(TEXT("SlideC"));
@@ -2718,6 +3019,13 @@ void FWinterImprints::Stamp(UWorld& World, const FVector& Around, const float No
 		DrawPatches(World, *Maps[Front].Get(), *Copy, Patches);
 	}
 	bStamped = true;
+	bFarStale = true;
+}
+
+bool FWinterImprints::FarNeedsMove(const FVector& Around) const
+{
+	const FVector2D Middle = FarCorner + FVector2D(ImprintFarSizeCm * 0.5f, ImprintFarSizeCm * 0.5f);
+	return !bHasFarWindow || FMath::Abs(Around.X - Middle.X) > ImprintFarRecentreCm || FMath::Abs(Around.Y - Middle.Y) > ImprintFarRecentreCm;
 }
 
 //near map into far map
@@ -2729,9 +3037,8 @@ void FWinterImprints::UpdateFar(UWorld& World, const FVector& Around, const floa
 		return;
 	}
 	const FVector2D Player(Around.X, Around.Y);
-	const FVector2D Middle = FarCorner + FVector2D(ImprintFarSizeCm * 0.5f, ImprintFarSizeCm * 0.5f);
 	FVector2D NewCorner = FarCorner;
-	if (!bHasFarWindow || FMath::Abs(Player.X - Middle.X) > ImprintFarRecentreCm || FMath::Abs(Player.Y - Middle.Y) > ImprintFarRecentreCm)
+	if (FarNeedsMove(Around))
 	{
 		NewCorner.X = FMath::RoundToDouble((Player.X - ImprintFarSizeCm * 0.5f) / ImprintFarSnapCm) * ImprintFarSnapCm;
 		NewCorner.Y = FMath::RoundToDouble((Player.Y - ImprintFarSizeCm * 0.5f) / ImprintFarSnapCm) * ImprintFarSnapCm;
@@ -2815,7 +3122,12 @@ namespace
 	//rebuild + capture timing
 	constexpr double RebuildSeconds = 1.0;
 
+	//later ones only while things still load
 	constexpr double CaptureTimes[] = { 0.15, 1.2, 3.0, 6.0 };
+	constexpr float KeepTexturesSeconds = 30.0f;
+
+	//spread over frames
+	constexpr double GatherBudget = 0.0005;   //[s]
 
 	constexpr double MovedCaptureSeconds = 0.1;
 
@@ -2879,6 +3191,9 @@ void FWinterPatternMask::Start(UWorld& World, const FWinterSettings& Settings, F
 	NextLook = FPlatformTime::Seconds() + LookSeconds;
 	Shot = FShot();
 	Looks.Reset();
+	Gather = FGather();
+	Uploads.Reset();
+	PatternTextures.Reset();
 	EnsureTargets();
 	TickerHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FWinterPatternMask::Tick), 0.0f);
 
@@ -2930,6 +3245,9 @@ void FWinterPatternMask::Stop()
 	bHavePatterns = false;
 	Shot = FShot();
 	Looks.Reset();
+	Gather = FGather();
+	Uploads.Reset();
+	PatternTextures.Reset();
 	Marker = nullptr;
 }
 
@@ -2995,6 +3313,10 @@ bool FWinterPatternMask::EnsureTargets()
 			return false;
 		}
 		Level.Diff.Reset(UMaterialInstanceDynamic::Create(DiffMaterial, GetTransientPackage()));
+		if (Level.Diff.IsValid())
+		{
+			Level.Diff->EnsureIsComplete();
+		}
 	}
 	return bOk;
 }
@@ -3090,12 +3412,17 @@ bool FWinterPatternMask::Tick(float DeltaTime)
 		NextLook = Now + LookSeconds;
 		UpdateWindows(Where, Now);
 	}
+	StepUploads();
 	RunDueCaptures(Now);
 
-	if (bLook && Now >= NextRebuild)
+	if (Gather.Next != INDEX_NONE)
+	{
+		StepGather();
+	}
+	else if (bLook && Now >= NextRebuild && Uploads.IsEmpty())
 	{
 		NextRebuild = Now + RebuildSeconds;
-		Rebuild(Where);
+		StartGather();
 	}
 	return true;
 }
@@ -3199,6 +3526,17 @@ UInstancedStaticMeshComponent* FWinterPatternMask::MakeProxy(AActor& Owner, UIns
 		Dynamic->SetVectorParameterValue(FName(WinterGame::PatternColorParameter), FLinearColor::White);
 		Dynamic->SetScalarParameterValue(FName(WinterGame::PatternOpacityParameter), 1.0f);
 		Proxy->SetMaterial(Slot, Dynamic);
+
+		//to know when they are loaded
+		if (bPainted)
+		{
+			TArray<UTexture*> Used;
+			Dynamic->GetUsedTextures(Used, EMaterialQualityLevel::Num, true, GMaxRHIFeatureLevel, true);
+			for (UTexture* Texture : Used)
+			{
+				PatternTextures.Add(Texture);
+			}
+		}
 	}
 
 	Proxy->AttachToComponent(Owner.GetRootComponent(), FAttachmentTransformRules::KeepWorldTransform);
@@ -3206,8 +3544,8 @@ UInstancedStaticMeshComponent* FWinterPatternMask::MakeProxy(AActor& Owner, UIns
 	return Proxy;
 }
 
-//remake copies
-void FWinterPatternMask::Rebuild(const FVector& Center)
+//components that can have a pattern
+void FWinterPatternMask::StartGather()
 {
 	UWorld* World = WorldPtr.Get();
 	if (!World)
@@ -3215,91 +3553,128 @@ void FWinterPatternMask::Rebuild(const FVector& Center)
 		return;
 	}
 
-	const FVector2D WindowCenter = Levels[1].Center;
-	const double WindowHalfCm = Levels[1].HalfCm;
-	const bool bMoved = bFarMoved;
+	Gather = FGather();
+	Gather.Next = 0;
+	Gather.Center = Levels[1].Center;
+	Gather.HalfCm = Levels[1].HalfCm;
+	Gather.bMoved = bFarMoved;
 	bFarMoved = false;
+	Gather.Hash = 0x811C9DC5u;
+	Gather.LowestZ = TNumericLimits<double>::Max();
+	Gather.HighestZ = -TNumericLimits<double>::Max();
 
-	struct FCopies
-	{
-		TArray<FTransform> Transforms;
-		TArray<float> Customs;
-		int32 Floats = 0;
-	};
-	TMap<UInstancedStaticMeshComponent*, FCopies> PerSource;
-	int32 Total = 0;
-	int32 ComponentsSeen = 0;
-	uint32 Hash = 0x811C9DC5u;
-	double LowestZ = TNumericLimits<double>::Max();
-	double HighestZ = -TNumericLimits<double>::Max();
-
-	//find patterned blocks in range
 	ForEachObjectOfClass(ULightweightHierarchicalInstancedStaticMeshComponent::StaticClass(), [&](UObject* Object)
 	{
 		UInstancedStaticMeshComponent* Component = Cast<UInstancedStaticMeshComponent>(Object);
-		if (!Component || !IsValid(Component) || Component->GetWorld() != World || !Component->IsRegistered())
+		if (Component && IsValid(Component) && Component->GetWorld() == World && Component->NumCustomDataFloats > PatternDataIndex)
 		{
-			return;
+			Gather.Components.Add(Component);
+		}
+	}, true);
+}
+
+//find patterned blocks in range
+void FWinterPatternMask::StepGather()
+{
+	const double Begun = FPlatformTime::Seconds();
+	while (Gather.Next < Gather.Components.Num() && FPlatformTime::Seconds() - Begun < GatherBudget)
+	{
+		UInstancedStaticMeshComponent* Component = Gather.Components[Gather.Next++].Get();
+		if (!Component || !IsValid(Component) || !Component->IsRegistered())
+		{
+			continue;
 		}
 		const int32 Floats = Component->NumCustomDataFloats;
 		UStaticMesh* Mesh = Component->GetStaticMesh();
 		if (Floats <= PatternDataIndex || !Mesh)
 		{
-			return;
+			continue;
 		}
-		++ComponentsSeen;
+		++Gather.ComponentsSeen;
 		//ignore no snow
 		if (Marker && Marker->IsRunning() && !Marker->GetsSnow(Mesh))
 		{
-			return;
+			continue;
 		}
 		const TArray<float>& Custom = Component->PerInstanceSMCustomData;
-		const int32 Count = Custom.Num() / Floats;
+		const int32 Count = FMath::Min(Custom.Num() / Floats, Component->PerInstanceSMData.Num());
 
 		//only look again if changed
 		FComponentLook& Look = Looks.FindOrAdd(TObjectKey<UInstancedStaticMeshComponent>(Component));
 		if (Look.bLooked && Look.Patterned == 0 && Look.Instances == Count && ++Look.Skipped < IdleRebuildsBetweenLooks)
 		{
-			return;
+			continue;
 		}
 		Look.bLooked = true;
 		Look.Instances = Count;
 		Look.Patterned = 0;
 		Look.Skipped = 0;
 
-		for (int32 Index = 0; Index < Count && Total < MaxInstances; ++Index)
+		const FTransform& ToWorld = Component->GetComponentTransform();
+		const bool bIdentity = ToWorld.Equals(FTransform::Identity, 1.e-4f);
+		FCopies Copies;
+		Copies.Source = Component;
+		Copies.Floats = Floats;
+		for (int32 Index = 0; Index < Count && Gather.Total < MaxInstances; ++Index)
 		{
-			const float Number = Custom[Index * Floats + PatternDataIndex];
-			if (Number < 0.5f)
+			if (Custom[Index * Floats + PatternDataIndex] < 0.5f)
 			{
 				continue;
 			}
 			++Look.Patterned;
+			//far ones skipped before the costly transform
+			const FVector Place = WinterInstanceLocation(Component->PerInstanceSMData[Index].Transform, ToWorld, bIdentity);
+			if (FMath::Abs(Place.X - Gather.Center.X) > Gather.HalfCm || FMath::Abs(Place.Y - Gather.Center.Y) > Gather.HalfCm)
+			{
+				continue;
+			}
 			FTransform Transform;
 			if (!Component->GetInstanceTransform(Index, Transform, /*bWorldSpace=*/true))
 			{
 				continue;
 			}
-			const FVector Location = Transform.GetLocation();
-			if (FMath::Abs(Location.X - WindowCenter.X) > WindowHalfCm || FMath::Abs(Location.Y - WindowCenter.Y) > WindowHalfCm)
-			{
-				continue;
-			}
-			FCopies& Copies = PerSource.FindOrAdd(Component);
-			Copies.Floats = Floats;
 			Copies.Transforms.Add(Transform);
+			const int32 First = Copies.Customs.Num();
 			Copies.Customs.Append(&Custom[Index * Floats], Floats);
-			LowestZ = FMath::Min(LowestZ, Location.Z);
-			HighestZ = FMath::Max(HighestZ, Location.Z);
-			++Total;
-			Hash = HashCombineFast(Hash, GetTypeHash(Component));
-			Hash = HashCombineFast(Hash, GetTypeHash(Location));
-			Hash = HashCombineFast(Hash, GetTypeHash(Number));
-		}
-	}, true);
+			//paint black, pattern white
+			for (int32 Channel = 0; Channel < 3; ++Channel)
+			{
+				Copies.Customs[First + PrimaryColorIndex + Channel] = 0.0f;
+				Copies.Customs[First + SecondaryColorIndex + Channel] = 1.0f;
+			}
 
+			//everything the copies get
+			const FVector Location = Transform.GetLocation();
+			const FQuat Rotation = Transform.GetRotation();
+			const FVector Scale = Transform.GetScale3D();
+			const double Placed[] = { Location.X, Location.Y, Location.Z, Rotation.X, Rotation.Y, Rotation.Z, Rotation.W, Scale.X, Scale.Y, Scale.Z };
+			Copies.Sum = FCrc::MemCrc32(Placed, sizeof(Placed), Copies.Sum);
+			Copies.Sum = FCrc::MemCrc32(&Copies.Customs[First], Floats * sizeof(float), Copies.Sum);
+
+			Gather.LowestZ = FMath::Min(Gather.LowestZ, Location.Z);
+			Gather.HighestZ = FMath::Max(Gather.HighestZ, Location.Z);
+			++Gather.Total;
+		}
+		if (Copies.Transforms.Num() > 0)
+		{
+			Gather.Hash = HashCombineFast(Gather.Hash, GetTypeHash(Component));
+			Gather.Hash = HashCombineFast(Gather.Hash, Copies.Sum);
+			Gather.Found.Add(MoveTemp(Copies));
+		}
+	}
+
+	if (Gather.Next >= Gather.Components.Num())
+	{
+		FinishGather();
+		Gather = FGather();
+	}
+}
+
+//queue the copies that changed
+void FWinterPatternMask::FinishGather()
+{
 	//clean up
-	if (Looks.Num() > ComponentsSeen * 2 + 32)
+	if (Looks.Num() > Gather.ComponentsSeen * 2 + 32)
 	{
 		for (auto It = Looks.CreateIterator(); It; ++It)
 		{
@@ -3311,24 +3686,25 @@ void FWinterPatternMask::Rebuild(const FVector& Center)
 	}
 
 	//skip if nothing changed
-	Hash = HashCombineFast(Hash, GetTypeHash(WindowCenter.X));
-	Hash = HashCombineFast(Hash, GetTypeHash(WindowCenter.Y));
-	Hash = HashCombineFast(Hash, static_cast<uint32>(Total));
-	if (!bMoved && Hash == LastHash)
+	uint32 Hash = HashCombineFast(Gather.Hash, GetTypeHash(Gather.Center.X));
+	Hash = HashCombineFast(Hash, GetTypeHash(Gather.Center.Y));
+	Hash = HashCombineFast(Hash, static_cast<uint32>(Gather.Total));
+	if (!Gather.bMoved && Hash == LastHash)
 	{
 		return;
 	}
-	LastHash = Hash;
 
 	//no patterns left
-	if (Total == 0)
+	if (Gather.Total == 0)
 	{
+		LastHash = Hash;
 		for (auto& Pair : Proxies)
 		{
 			DestroyCopy(Pair.Value.Painted);
 			DestroyCopy(Pair.Value.Plain);
 		}
 		Proxies.Reset();
+		PatternTextures.Reset();
 		bHavePatterns = false;
 		for (FLevel& Level : Levels)
 		{
@@ -3342,11 +3718,17 @@ void FWinterPatternMask::Rebuild(const FVector& Center)
 	{
 		return;
 	}
+	LastHash = Hash;
 
 	//remove unused copies
+	TSet<TObjectKey<UInstancedStaticMeshComponent>> Used;
+	for (const FCopies& Copies : Gather.Found)
+	{
+		Used.Add(TObjectKey<UInstancedStaticMeshComponent>(Copies.Source.Get()));
+	}
 	for (auto It = Proxies.CreateIterator(); It; ++It)
 	{
-		if (!PerSource.Contains(It.Key().ResolveObjectPtr()))
+		if (!Used.Contains(It.Key()))
 		{
 			DestroyCopy(It.Value().Painted);
 			DestroyCopy(It.Value().Plain);
@@ -3354,16 +3736,43 @@ void FWinterPatternMask::Rebuild(const FVector& Center)
 		}
 	}
 
+	for (FCopies& Copies : Gather.Found)
+	{
+		const FProxySet* Set = Proxies.Find(TObjectKey<UInstancedStaticMeshComponent>(Copies.Source.Get()));
+		if (!Set || !Set->Painted.IsValid() || !Set->Plain.IsValid() || Set->Floats != Copies.Floats || Set->Sum != Copies.Sum)
+		{
+			Uploads.Add(MoveTemp(Copies));
+		}
+	}
+
 	//retake half done pictures
 	Shot = FShot();
-	for (TPair<UInstancedStaticMeshComponent*, FCopies>& Pair : PerSource)
+	CaptureHeightCm = static_cast<float>(Gather.HighestZ + 3000.0);
+	CaptureDepthCm = static_cast<float>((Gather.HighestZ - Gather.LowestZ) + 6000.0);
+	bHavePatterns = true;
+	if (Uploads.IsEmpty())
 	{
-		FProxySet* Set = FindOrMakeProxies(*Pair.Key);
-		if (!Set)
+		PlanCaptures();
+	}
+}
+
+//a few components a frame
+void FWinterPatternMask::StepUploads()
+{
+	if (Uploads.IsEmpty())
+	{
+		return;
+	}
+	while (!Uploads.IsEmpty() && WinterAskFrame(EWinterWork::PatternCopies, WinterShare::PatternCopy))
+	{
+		const FCopies Copies = Uploads.Pop();
+		UInstancedStaticMeshComponent* Source = Copies.Source.Get();
+		FProxySet* Set = Source && IsValid(Source) ? FindOrMakeProxies(*Source) : nullptr;
+		if (!Set || Set->Floats != Copies.Floats)
 		{
 			continue;
 		}
-		FCopies& Copies = Pair.Value;
+		WinterUseFrame(WinterShare::PatternCopy);
 		const int32 Floats = Copies.Floats;
 		const int32 Count = Copies.Transforms.Num();
 		for (int32 Pass = 0; Pass < 2; ++Pass)
@@ -3380,13 +3789,6 @@ void FWinterPatternMask::Rebuild(const FVector& Center)
 			for (int32 Index = 0; Index < Count; ++Index)
 			{
 				FMemory::Memcpy(Row.GetData(), &Copies.Customs[Index * Floats], Floats * sizeof(float));
-
-				//paint black, pattern white
-				for (int32 Channel = 0; Channel < 3; ++Channel)
-				{
-					Row[PrimaryColorIndex + Channel] = 0.0f;
-					Row[SecondaryColorIndex + Channel] = 1.0f;
-				}
 				if (Pass == 1)
 				{
 					Row[PatternDataIndex] = 0.0f;
@@ -3395,12 +3797,24 @@ void FWinterPatternMask::Rebuild(const FVector& Center)
 			}
 			Proxy->MarkRenderStateDirty();
 		}
+		Set->Sum = Copies.Sum;
 	}
+	if (Uploads.IsEmpty())
+	{
+		PlanCaptures();
+	}
+}
 
-	//capture a few times, textures load late
-	CaptureHeightCm = static_cast<float>(HighestZ + 3000.0);
-	CaptureDepthCm = static_cast<float>((HighestZ - LowestZ) + 6000.0);
-	bHavePatterns = true;
+//pictures of the new copies
+void FWinterPatternMask::PlanCaptures()
+{
+	for (const TWeakObjectPtr<UTexture>& Texture : PatternTextures)
+	{
+		if (UTexture* Loaded = Texture.Get())
+		{
+			Loaded->SetForceMipLevelsToBeResident(KeepTexturesSeconds);
+		}
+	}
 
 	const double Now = FPlatformTime::Seconds();
 	for (FLevel& Level : Levels)
@@ -3413,10 +3827,33 @@ void FWinterPatternMask::Rebuild(const FVector& Center)
 	}
 }
 
+bool FWinterPatternMask::IsStillLoading()
+{
+	for (const TWeakObjectPtr<UTexture>& Texture : PatternTextures)
+	{
+		UTexture* Loading = Texture.Get();
+		if (Loading && !Loading->IsFullyStreamedIn())
+		{
+			return true;
+		}
+	}
+	for (const auto& Pair : Proxies)
+	{
+		const UInstancedStaticMeshComponent* Painted = Pair.Value.Painted.Get();
+		const UInstancedStaticMeshComponent* Plain = Pair.Value.Plain.Get();
+		if ((Painted && Painted->IsPSOPrecaching()) || (Plain && Plain->IsPSOPrecaching()))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 //one map at a time
 void FWinterPatternMask::RunDueCaptures(const double Now)
 {
-	if (!bHavePatterns)
+	//not of half filled copies
+	if (!bHavePatterns || !Uploads.IsEmpty())
 	{
 		return;
 	}
@@ -3426,10 +3863,15 @@ void FWinterPatternMask::RunDueCaptures(const double Now)
 		if (Level.Due.Num() > 0 && Now >= Level.Due[0])
 		{
 			Level.Due.RemoveAt(0);
+			//everything there: no later ones needed
+			if (!IsStillLoading())
+			{
+				Level.Due.Reset();
+			}
 			Shot = { Index, 0, Level.Center, CaptureHeightCm, CaptureDepthCm };
 		}
 	}
-	if (Shot.Level != INDEX_NONE && WinterTakeFrame())
+	if (Shot.Level != INDEX_NONE && WinterTakeFrame(EWinterWork::PatternPictures, WinterShare::Picture))
 	{
 		TakePicture();
 	}

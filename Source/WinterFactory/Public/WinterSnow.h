@@ -29,6 +29,7 @@ class APawn;
 class UTexture2D;
 class AActor;
 class FWinterStencilMarker;
+class FWinterActorCache;
 class UInstancedStaticMeshComponent;
 class UMaterialInstanceDynamic;
 class USceneCaptureComponent2D;
@@ -48,11 +49,20 @@ public:
 	void Start(UWorld& World, const FWinterSettings& Settings);
 	void Stop();
 	void Shutdown();
+	//weather away: nothing runs, the plain snow tags stay
+	void Pause();
+	//once a second while away
+	void KeepPaused(UWorld& World);
+
+	//shared actor cache
+	void SetActorCache(FWinterActorCache* InCache) { ActorCache = InCache; MoverSnow.SetActorCache(InCache); }
 
 	void Apply(const FWinterSettings& Settings);
 
 	//0 = boxes hidden
 	void SetPresence(float Value);
+	//null while glass gets no snow
+	UMaterialInterface* GetGlassMaterial() const { return GlassInstance.Get(); }
 
 	void SetCoverTextures(const class FWinterRainMap& Cover);
 	void SetWallTextures(UTexture* Walls, UTexture* Index);
@@ -66,6 +76,8 @@ private:
 	float Presence = 1.0f;
 
 	UMaterialInstanceDynamic* MakeMaterial(UWorld& World, const FWinterSettings& Settings, FString& OutName) const;
+	//snow on glass, made while its setting is on
+	void MakeGlassMaterial(const FWinterSettings& Settings);
 
 	//material values
 	UMaterialParameterCollectionInstance* GetParameters();
@@ -73,9 +85,16 @@ private:
 	void WriteParameters(const FWinterSettings& Settings);
 	void ApplyTextures(bool bWantRealSnow);
 
-	//foliage
+	//foliage, found by the walk below and when a level streams in
 	int32 PatchFoliageTypes();
-	void ScanFoliage(UWorld& World, const FVector& CameraLocation);
+	void QueueFoliage(const AActor& Owner);
+	//what is loaded already, once per start
+	void QueueLoadedFoliage(UWorld& World);
+	//nearest last, it is taken first
+	void SortFoliage(const FVector& From);
+	bool bSortFoliage = false;
+	void OnLevelAdded(ULevel* Level, UWorld* World);
+	FDelegateHandle LevelHandle;
 
 	//players
 	void ScanPlayers(UWorld& World);
@@ -88,17 +107,22 @@ private:
 	void ScanCreatures(UWorld& World);
 	void RestoreCreatures();
 
-	//plain snow things, a little each frame
+	//new actors, a little each frame
 	void StartNaturalScan(UWorld& World, const FVector& CameraLocation);
 	void StepNaturalScan();
 	void LookAtNatural(AActor& Owner);
+	//by mesh
+	EFlatKind KindOfMesh(const UStaticMesh* Mesh);
 	void FinishNaturalScan();
 	static uint32 FlatMaskOf(const FWinterSettings& Settings);
 	bool KeepsFlat(EFlatKind Kind) const { return (FlatMask & (1u << uint32(Kind))) != 0; }
 	uint32 FlatMask = 0;
 	void RestoreNatural();
+	//everything but the plain snow tags
+	void Halt();
 
 	bool bRunning = false;
+	bool bPaused = false;
 
 	//snow textures
 	bool bTexturesSet = false;
@@ -113,15 +137,12 @@ private:
 	double NextPlayerScan = 0.0;
 	FString ActiveName;
 	bool bPlaced = false;
-	double NextScanTime = 0.0;
-	int32 FoliageIdleScans = 0;
-	double NextFoliageCheck = 0.0;
-	int32 FoliageActorCount = -1;
 
 	//decal
 	TWeakObjectPtr<UWorld> WorldPtr;
 	TWeakObjectPtr<ADecalActor> Actor;
 	TStrongObjectPtr<UMaterialInstanceDynamic> Instance;
+	TStrongObjectPtr<UMaterialInstanceDynamic> GlassInstance;
 
 	//textures from other features
 	TWeakObjectPtr<UTexture> RoofTexture;
@@ -137,6 +158,8 @@ private:
 	TWeakObjectPtr<UMaterialParameterCollection> Collection;
 	TMap<FName, float> Written;
 	TArray<TWeakObjectPtr<UFoliageInstancedStaticMeshComponent>> PendingFoliage;
+	//what is in it, each only once
+	TSet<TWeakObjectPtr<UFoliageInstancedStaticMeshComponent>> QueuedFoliage;
 	TMap<TWeakObjectPtr<UMeshComponent>, bool> ChangedPlayers;
 
 	//snow on players
@@ -217,6 +240,7 @@ private:
 	void RestoreContactShadows();
 	TMap<TWeakObjectPtr<ULightComponent>, float> Suns;
 	double NextSunCheck = 0.0;
+	FWinterActorCache* ActorCache = nullptr;
 
 	FTSTicker::FDelegateHandle TickerHandle;
 };
@@ -229,6 +253,9 @@ public:
 
 	//active check
 	bool IsRunning() const { return bRunning; }
+
+	//shared actor cache
+	void SetActorCache(FWinterActorCache* InCache) { ActorCache = InCache; }
 
 	//start / apply settings
 	void Start(UWorld& World, const FWinterSettings& Settings);
@@ -278,8 +305,22 @@ private:
 
 	bool Tick(float DeltaTime);
 
-	//find machines
-	void ScanMachines(UWorld& World, const FVector2D& CameraCm);
+	//find machines, a little each tick
+	void StartMachineScan(const FVector2D& CameraCm);
+	void StepMachineScan(UWorld& World);
+	void ForgetMachines();
+	//still to look at, and the list being built
+	TArray<TWeakObjectPtr<AFGBuildableFactory>> Unlooked;
+	struct FFound
+	{
+		FMachine Machine;
+		int32 Old = INDEX_NONE;
+	};
+	TArray<FFound> Found;
+	TMap<TWeakObjectPtr<const AFGBuildableFactory>, int32> Known;
+	FVector2D ScanFrom = FVector2D::ZeroVector;
+	bool bScanning = false;
+	bool bSameMachines = true;
 	//warm + cool ground
 	void UpdateHeat(float Seconds, const FVector2D& CameraCm);
 
@@ -306,6 +347,7 @@ private:
 
 	//last sent
 	FLinearColor PushedHeat = FLinearColor(-1.0f, -1.0f, -1.0f, -1.0f);
+	FWinterActorCache* ActorCache = nullptr;
 };
 
 //footprints
@@ -316,6 +358,9 @@ public:
 
 	//active check
 	bool IsRunning() const { return bRunning; }
+
+	//shared actor cache
+	void SetActorCache(FWinterActorCache* InCache) { ActorCache = InCache; }
 
 	//start / apply settings
 	void Start(UWorld& World, const FWinterSettings& Settings);
@@ -362,6 +407,10 @@ private:
 
 	//near map into far map
 	void UpdateFar(UWorld& World, const FVector& Around, float Now);
+	//the player left the far window's middle
+	bool FarNeedsMove(const FVector& Around) const;
+	//stamped since the far map was drawn
+	bool bFarStale = false;
 	void PushParameters(UWorld& World, float Now);
 
 	bool bRunning = false;
@@ -402,6 +451,7 @@ private:
 	double NextFind = 0.0;
 	double LastStamp = 0.0;
 	double NextPush = 0.0;
+	FWinterActorCache* ActorCache = nullptr;
 };
 
 //clear patterns
@@ -430,6 +480,33 @@ private:
 		TWeakObjectPtr<UInstancedStaticMeshComponent> Painted;
 		TWeakObjectPtr<UInstancedStaticMeshComponent> Plain;
 		int32 Floats = 0;
+		uint32 Sum = 0;            //of what the copies hold
+	};
+
+	//patterned blocks of one component, painted for the copies
+	struct FCopies
+	{
+		TWeakObjectPtr<UInstancedStaticMeshComponent> Source;
+		TArray<FTransform> Transforms;
+		TArray<float> Customs;
+		int32 Floats = 0;
+		uint32 Sum = 0;
+	};
+
+	//look at the blocks, spread over frames
+	struct FGather
+	{
+		TArray<TWeakObjectPtr<UInstancedStaticMeshComponent>> Components;
+		int32 Next = INDEX_NONE;   //none being looked at
+		TArray<FCopies> Found;
+		FVector2D Center = FVector2D::ZeroVector;
+		double HalfCm = 0.0;
+		bool bMoved = false;
+		int32 Total = 0;
+		int32 ComponentsSeen = 0;
+		uint32 Hash = 0;
+		double LowestZ = 0.0;
+		double HighestZ = 0.0;
 	};
 
 	//last check of a component
@@ -472,10 +549,18 @@ private:
 	//move maps with player
 	void UpdateWindows(const FVector& Center, double Now);
 
-	//remake copies
-	void Rebuild(const FVector& Center);
+	//find patterned blocks, some a frame
+	void StartGather();
+	void StepGather();
+	void FinishGather();
+
+	//remake copies, some a frame
+	void StepUploads();
+	void PlanCaptures();
 
 	void RunDueCaptures(double Now);
+	//textures or shaders not ready
+	bool IsStillLoading();
 
 	//next picture
 	void TakePicture();
@@ -491,6 +576,9 @@ private:
 	FWinterStencilMarker* Marker = nullptr;
 	TMap<TObjectKey<UInstancedStaticMeshComponent>, FComponentLook> Looks;
 	TMap<TObjectKey<UInstancedStaticMeshComponent>, FProxySet> Proxies;
+	FGather Gather;
+	TArray<FCopies> Uploads;       //copies waiting to be filled
+	TSet<TWeakObjectPtr<UTexture>> PatternTextures;
 	TWeakObjectPtr<UWorld> WorldPtr;
 
 	//copies + capture

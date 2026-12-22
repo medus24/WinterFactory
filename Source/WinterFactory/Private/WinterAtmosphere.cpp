@@ -6,10 +6,10 @@
 #include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialParameterCollectionInstance.h"
 #include "UObject/UObjectHash.h"
-#include "UObject/UObjectIterator.h"
 #include "EngineUtils.h"
 #include "Components/MeshComponent.h"
 #include "FGSkySphere.h"
+#include "FGTimeSubsystem.h"
 #include "FGWeatherReaction.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "UObject/UnrealType.h"
@@ -19,15 +19,13 @@
 #include "GameFramework/DefaultPawn.h"
 #include "UObject/StructOnScope.h"
 #include "Engine/Engine.h"
-#include "Engine/GameViewportClient.h"
 #include "GameFramework/Pawn.h"
 #include "GameFramework/PlayerController.h"
 #include "NiagaraComponent.h"
-#include "NiagaraEmitter.h"
-#include "NiagaraEmitterHandle.h"
 #include "NiagaraFunctionLibrary.h"
-#include "NiagaraSpriteRendererProperties.h"
 #include "NiagaraSystem.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
 #include "WinterCore.h"
 
 namespace
@@ -809,6 +807,12 @@ namespace
 
 	//half width of the snowfall box
 	constexpr float BoxHalfCm = 1000.0f;
+	//falling snow: as measured from the game's effect, and as the mesh is built
+	constexpr float FlakesPerSnow = 6500.0f;
+	constexpr float FlakesPerCopy = 16384.0f;
+	//room for a copy's number inside a box
+	constexpr int32 CopiesMost = 64;
+	constexpr double FlakeBoxHeightCm = 3000.0;
 	//menu box distance
 	constexpr float MenuAheadCm = 500.0f;
 
@@ -818,14 +822,67 @@ namespace
 		return 1 + FMath::Clamp(FMath::RoundToInt32((Range - 5.0f) / 10.0f), 0, 3);
 	}
 
-	//drift roof ray
-	constexpr float DriftRayLength = 8000.0f;
+	//roof ray
+	constexpr float RoofRayLength = 8000.0f;
+	//drift under a roof
 	constexpr float DriftFadeSpeed = 2.0f;
 	constexpr float DriftHideBelow = 0.02f;
 
 	//cover maps of the flake material
 	const FName FlakeRoofParameter(TEXT("CoverRoofMap"));
 	const FName FlakeTerrainParameter(TEXT("CoverTerrainMap"));
+	//what else the flake material is told
+	const FName FlakeCoverOnParameter(TEXT("FlakeCoverOn"));
+	const FName FlakeDayParameter(TEXT("FlakeDay"));
+	const FName FlakeDriftParameter(TEXT("FlakeDrift"));
+	const FName FlakeCentreParameter(TEXT("FlakeCentre"));
+	const FName FlakeTimeParameter(TEXT("FlakeTime"));
+	const FName FlakeCountParameter(TEXT("FlakeCount"));
+	//the game's day share where flakes reach full glow
+	constexpr float FlakeFullDay = 0.35f;
+
+	//search for open sky around a roof
+	constexpr int32 ShiftDirections = 16;
+	constexpr int32 ShiftSteps = 10;
+	constexpr float ShiftStepCm = 400.0f;
+	//open sky ahead counts as closer
+	constexpr float ShiftViewPull = 0.5f;
+	//box move speed
+	constexpr float BoxMoveSpeedCmPerSec = 2000.0f;
+
+	//nearest open sky, favouring where you look
+	template <typename FCovered>
+	bool NearestOpenSky(const FVector2D& View, const FCovered& Covered, FVector2D& OutOffset)
+	{
+		struct FSpot
+		{
+			FVector2D Offset;
+			double Cost;
+		};
+		TArray<FSpot, TInlineAllocator<ShiftDirections * ShiftSteps>> Spots;
+		for (int32 Direction = 0; Direction < ShiftDirections; ++Direction)
+		{
+			const double Angle = UE_DOUBLE_TWO_PI * Direction / ShiftDirections;
+			const FVector2D Way(FMath::Cos(Angle), FMath::Sin(Angle));
+			const double Weight = 1.0 - ShiftViewPull * FVector2D::DotProduct(Way, View);
+			for (int32 Step = 1; Step <= ShiftSteps; ++Step)
+			{
+				Spots.Add({ Way * (Step * ShiftStepCm), Step * ShiftStepCm * Weight });
+			}
+		}
+		Spots.Sort([](const FSpot& A, const FSpot& B) { return A.Cost < B.Cost; });
+
+		//first with nothing overhead
+		for (const FSpot& Spot : Spots)
+		{
+			if (!Covered(Spot.Offset))
+			{
+				OutOffset = Spot.Offset;
+				return true;
+			}
+		}
+		return false;
+	}
 }
 
 bool FWinterSnowfall::IsRunning() const
@@ -846,6 +903,13 @@ void FWinterSnowfall::Start(UWorld& InWorld, const FWinterSettings& Settings)
 	Current = Settings;
 	RefreshCount = 0;
 	DriftCover = DriftCoverTarget = 1.0f;
+	BoxShift = BoxShiftTarget = FVector2D::ZeroVector;
+	LastShiftEye = FVector::ZeroVector;
+	LastShiftView = FVector2D::ZeroVector;
+	CachedOpenOffset = FVector2D::ZeroVector;
+	LastShiftSearchTime = -100.0;
+	bShiftCacheValid = false;
+	bCachedOpenFound = false;
 	for (FDrivenScalar* Parameter : {&Rain, &WorldWetness, &Snow, &WindStrength, &WindSpeed, &WindMacroStrength, &WindMicroStrength})
 	{
 		Parameter->bInit = false;
@@ -895,15 +959,10 @@ void FWinterSnowfall::Stop()
 		HideOrRestoreRain(false);
 		HideOrRestoreGameSnow(false);
 
-		TArray<TWeakObjectPtr<UNiagaraComponent>> Effects = SnowfallComponents;
-		Effects.Add(DriftComponent);
-		for (const TWeakObjectPtr<UNiagaraComponent>& Slot : Effects)
+		UNiagaraComponent* Drift = DriftComponent.Get();
+		if (Drift && IsValid(Drift))
 		{
-			UNiagaraComponent* Component = Slot.Get();
-			if (Component && IsValid(Component))
-			{
-				Component->DestroyComponent();
-			}
+			Drift->DestroyComponent();
 		}
 
 		if (UMaterialParameterCollectionInstance* Instance = GetInstance())
@@ -921,15 +980,28 @@ void FWinterSnowfall::Stop()
 void FWinterSnowfall::Shutdown()
 {
 	Unregister();
-	SwapFlakes(false);
+	//the holder goes with its world, or here
+	if (AActor* Holder = FlakeHolder.Get())
+	{
+		if (Holder->GetWorld() && !Holder->GetWorld()->bIsTearingDown)
+		{
+			Holder->Destroy();
+		}
+	}
+	FlakeHolder.Reset();
+	FlakeCopies.Reset();
+	Flakes.Reset();
+	FlakeSide = FlakePerBox = 0;
 	World.Reset();
 	Collection.Reset();
-	SnowfallComponents.Reset();
 	DriftComponent.Reset();
 	HiddenRain.Reset();
 	HiddenSnow.Reset();
 	RainStartSound.Reset();
 	bRainAudioSilenced = false;
+	bShiftCacheValid = false;
+	bCachedOpenFound = false;
+	LastShiftSearchTime = -100.0;
 }
 
 void FWinterSnowfall::Unregister()
@@ -1080,6 +1152,7 @@ void FWinterSnowfall::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*TickType
 	}
 
 	DriftCover = FMath::FInterpTo(DriftCover, DriftCoverTarget, DeltaSeconds, DriftFadeSpeed);
+	BoxShift = FMath::Vector2DInterpConstantTo(BoxShift, BoxShiftTarget, DeltaSeconds, BoxMoveSpeedCmPerSec);
 
 	const APlayerController* Controller = Owner->GetFirstPlayerController();
 	const APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
@@ -1087,7 +1160,7 @@ void FWinterSnowfall::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*TickType
 	{
 		const bool bMenu = IsMenuWorld(*Owner) && Controller->PlayerCameraManager;
 		//menu exception
-		const FVector Centre = bMenu ? Controller->PlayerCameraManager->GetCameraLocation() + Controller->PlayerCameraManager->GetCameraRotation().Vector() * (MenuAheadCm * Current.SnowSize)
+		const FVector Centre = bMenu ? Controller->PlayerCameraManager->GetCameraLocation() + Controller->PlayerCameraManager->GetCameraRotation().Vector() * MenuAheadCm
 			: Root->GetComponentLocation();
 		const auto Place = [](UNiagaraComponent& Effect, const FVector& Where)
 		{
@@ -1099,17 +1172,8 @@ void FWinterSnowfall::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*TickType
 			}
 			Effect.SetWorldLocation(Where);
 		};
-		const int32 Side = FMath::RoundToInt32(FMath::Sqrt(static_cast<float>(SnowfallComponents.Num())));
-		const double Width = 2.0 * BoxHalfCm * Current.SnowSize;
-		for (int32 Index = 0; Index < SnowfallComponents.Num(); ++Index)
-		{
-			UNiagaraComponent* Snowfall = SnowfallComponents[Index].Get();
-			if (Snowfall && IsValid(Snowfall))
-			{
-				const double Middle = 0.5 * (Side - 1);
-				Place(*Snowfall, Centre + FVector((Index % Side - Middle) * Width, (Index / Side - Middle) * Width, 0.0));
-			}
-		}
+		//boxes lean out from under a roof
+		UpdateFlakes(*Owner, Centre + FVector(BoxShift, 0.0), DeltaSeconds);
 
 		UNiagaraComponent* Drift = DriftComponent.Get();
 		if (bMenu && Drift && IsValid(Drift))
@@ -1199,13 +1263,15 @@ void FWinterSnowfall::Refresh()
 		}
 	}
 
-	//drift roof check
+	//roof checks
 	DriftCoverTarget = 1.0f;
+	BoxShiftTarget = FVector2D::ZeroVector;
 	const APlayerController* Controller = Owner->GetFirstPlayerController();
 	const APawn* Pawn = Controller ? Controller->GetPawn() : nullptr;
-	if (Current.bSnowDrift && Current.bSnowfallCover && Presence > 0.0f && Pawn && Controller->PlayerCameraManager && !IsMenuWorld(*Owner))
+	const bool bDrift = Current.bSnowDrift && Presence > 0.0f;
+	if (Current.bSnowfallCover && (bDrift || bWanted) && Pawn && Controller->PlayerCameraManager && !IsMenuWorld(*Owner))
 	{
-		FCollisionQueryParams Params(SCENE_QUERY_STAT(WinterDriftCover), /*bTraceComplex=*/false, Pawn);
+		FCollisionQueryParams Params(SCENE_QUERY_STAT(WinterRoofCheck), /*bTraceComplex=*/false, Pawn);
 		TArray<AActor*> Attached;
 		Pawn->GetAttachedActors(Attached);
 		Params.AddIgnoredActors(Attached);
@@ -1214,8 +1280,66 @@ void FWinterSnowfall::Refresh()
 		{
 			Params.AddIgnoredActor(Parent);
 		}
-		const FVector Start = Controller->PlayerCameraManager->GetCameraLocation();
-		DriftCoverTarget = Owner->LineTraceTestByChannel(Start, Start + FVector::UpVector * DriftRayLength, ECC_Visibility, Params) ? 0.0f : 1.0f;
+		const FVector Eye = Controller->PlayerCameraManager->GetCameraLocation();
+		const auto Covered = [Owner, &Eye, &Params](const FVector2D& Offset)
+		{
+			const FVector Start = Eye + FVector(Offset, 0.0);
+			return Owner->LineTraceTestByChannel(Start, Start + FVector::UpVector * RoofRayLength, ECC_Visibility, Params);
+		};
+
+		const bool bUnderRoof = Covered(FVector2D::ZeroVector);
+		DriftCoverTarget = bDrift && bUnderRoof ? 0.0f : 1.0f;
+
+		//move the boxes to where snow can be seen falling (cache NearestOpenSky unless moved/turned/expired or 1-ray check invalidates)
+		if (bWanted && Current.bSnowfallShift && bUnderRoof)
+		{
+			FVector2D Open = FVector2D::ZeroVector;
+			bool bHaveOpen = false;
+			const FVector2D View = FVector2D(Controller->PlayerCameraManager->GetCameraRotation().Vector()).GetSafeNormal();
+			const double Now = FPlatformTime::Seconds();
+			const bool bMoved = FVector::DistSquared2D(Eye, LastShiftEye) > 100.0 * 100.0 || FMath::Abs(Eye.Z - LastShiftEye.Z) > 150.0;
+			const bool bSameView = View.IsNearlyZero() ? LastShiftView.IsNearlyZero() : (FVector2D::DotProduct(View, LastShiftView) >= 0.966);
+			const bool bExpired = (Now - LastShiftSearchTime) >= 1.0;
+			const bool bCacheHit = bShiftCacheValid && !bMoved && bSameView && !bExpired
+				&& (!bCachedOpenFound || !Covered(CachedOpenOffset));
+
+			if (bCacheHit)
+			{
+				if (bCachedOpenFound)
+				{
+					Open = CachedOpenOffset;
+					bHaveOpen = true;
+				}
+			}
+			else
+			{
+				bHaveOpen = NearestOpenSky(View, Covered, Open);
+				LastShiftEye = Eye;
+				LastShiftView = View;
+				LastShiftSearchTime = Now;
+				CachedOpenOffset = Open;
+				bCachedOpenFound = bHaveOpen;
+				bShiftCacheValid = true;
+			}
+			if (bHaveOpen)
+			{
+				//more boxes already reach further
+				const double Spare = (SnowSide(Current.SnowfallRange) - 1) * BoxHalfCm;
+				const double Distance = Open.Size();
+				if (Distance > SMALL_NUMBER)
+				{
+					BoxShiftTarget = Open * (FMath::Max(Distance - Spare, 0.0) / Distance);
+				}
+			}
+		}
+		else
+		{
+			bShiftCacheValid = false;
+		}
+	}
+	else
+	{
+		bShiftCacheValid = false;
 	}
 
 	UpdateEffects(*Owner);
@@ -1277,8 +1401,7 @@ void FWinterSnowfall::HideOrRestoreGameSnow(const bool bHide)
 	ForEachObjectOfClass(UNiagaraComponent::StaticClass(), [this, System](UObject* Object)
 	{
 		UNiagaraComponent* Component = Cast<UNiagaraComponent>(Object);
-		if (!Component || !IsValid(Component) || Component->GetAsset() != System || Component->GetWorld() != World.Get()
-			|| SnowfallComponents.Contains(Component))
+		if (!Component || !IsValid(Component) || Component->GetAsset() != System || Component->GetWorld() != World.Get())
 		{
 			return;
 		}
@@ -1548,101 +1671,160 @@ UNiagaraComponent* FWinterSnowfall::EnsureEffect(UWorld& Owner, TWeakObjectPtr<U
 
 void FWinterSnowfall::SetCoverTextures(UTexture* RoofMap, UTexture* TerrainMap)
 {
+	if (RoofTexture.Get() == RoofMap && TerrainTexture.Get() == TerrainMap)
+	{
+		return;
+	}
 	RoofTexture = RoofMap;
 	TerrainTexture = TerrainMap;
-	if (UMaterialInstanceDynamic* Material = Flakes.Get())
+	//no map, nothing read
+	if (Flakes && RoofMap)
 	{
-		//no map, nothing read
-		if (RoofMap)
-		{
-			Material->SetTextureParameterValue(FlakeRoofParameter, RoofMap);
-		}
-		if (TerrainMap)
-		{
-			Material->SetTextureParameterValue(FlakeTerrainParameter, TerrainMap);
-		}
+		Flakes->SetTextureParameterValue(FlakeRoofParameter, RoofMap);
+	}
+	if (Flakes && TerrainMap)
+	{
+		Flakes->SetTextureParameterValue(FlakeTerrainParameter, TerrainMap);
 	}
 }
 
-//restart effects after the swap
-void FWinterSnowfall::SwapFlakes(const bool bSwap)
+//moves the boxes and tells the flake material, every frame
+void FWinterSnowfall::UpdateFlakes(UWorld& Owner, const FVector& Middle, const float DeltaSeconds)
 {
-	SwappedRenderers.RemoveAll([](const TWeakObjectPtr<UNiagaraSpriteRendererProperties>& Weak) { return !Weak.IsValid(); });
-	if (bSwap == !SwappedRenderers.IsEmpty())
+	AActor* Holder = FlakeHolder.Get();
+	if (!Holder || !Flakes || FlakeSide <= 0)
+	{
+		return;
+	}
+	Holder->SetActorLocation(Middle);
+
+	const double Width = 2.0 * BoxHalfCm;
+	if (!Owner.IsPaused())
+	{
+		FlakeTime = FMath::Fmod(FlakeTime + DeltaSeconds, 3600.0);
+		//your wind times the weather's, along the game's wind (+x)
+		const float Speed = Current.SnowfallWind * 100.0f * WindScale;
+		//wraps where all flake speeds line up again
+		FlakeDrift = FMath::Fmod(FlakeDrift + Speed * DeltaSeconds, 4.0 * Width);
+	}
+
+	//no glow at night, the menu is always white
+	const AFGTimeOfDaySubsystem* Time = AFGTimeOfDaySubsystem::Get(&Owner);
+	const float Day = IsMenuWorld(Owner) ? 1.0f : Time ? FMath::SmoothStep(0.0f, FlakeFullDay, Time->GetDayPct()) : 0.0f;
+
+	//where in its box a copy stands; all copies agree, boxes are whole widths apart
+	const FVector First = Middle - FVector(0.5 * (FlakeSide - 1) * Width, 0.5 * (FlakeSide - 1) * Width, 0.0);
+	Flakes->SetVectorParameterValue(FlakeCentreParameter, FLinearColor(static_cast<float>(FMath::Fmod(First.X, Width) / Width),
+		static_cast<float>(FMath::Fmod(First.Y, Width) / Width), static_cast<float>(FMath::Fmod(First.Z, FlakeBoxHeightCm) / FlakeBoxHeightCm), 0.0f));
+	Flakes->SetScalarParameterValue(FlakeTimeParameter, static_cast<float>(FlakeTime));
+	Flakes->SetScalarParameterValue(FlakeCountParameter, Falling * BoxCopies(Owner));
+	Flakes->SetScalarParameterValue(FlakeDriftParameter, static_cast<float>(FlakeDrift));
+	Flakes->SetScalarParameterValue(FlakeDayParameter, Current.bSnowfallWhite ? Day : 0.0f);
+	Flakes->SetScalarParameterValue(FlakeCoverOnParameter, Current.bSnowfallCover ? 1.0f : 0.0f);
+}
+
+float FWinterSnowfall::BoxCopies(const UWorld& Owner) const
+{
+	const float Strength = IsMenuWorld(Owner) ? MenuSnowStrength : SnowStrength;
+	return FMath::Max(Strength * Current.SnowAmount, Current.SnowMin) * FlakesPerSnow / FlakesPerCopy;
+}
+
+//copies of one mesh per box; the shader does the rest
+void FWinterSnowfall::UpdateSnowfall(UWorld& Owner, const int32 Side)
+{
+	AActor* Holder = FlakeHolder.Get();
+	const int32 PerBox = Side > 0 ? FMath::Clamp(FMath::CeilToInt32(BoxCopies(Owner)), 1, CopiesMost) : 0;
+	if (Holder && Side == FlakeSide && PerBox == FlakePerBox)
+	{
+		//copies without a living flake are not drawn
+		const int32 Used = FMath::CeilToInt32(Falling * BoxCopies(Owner));
+		for (int32 Index = 0; Index < FlakeCopies.Num(); ++Index)
+		{
+			UStaticMeshComponent* Copy = FlakeCopies[Index].Get();
+			if (Copy && Copy->IsVisible() != (Index % PerBox < Used))
+			{
+				Copy->SetVisibility(Index % PerBox < Used);
+			}
+		}
+		return;
+	}
+
+	if (Holder)
+	{
+		Holder->Destroy();
+		Holder = nullptr;
+	}
+	FlakeHolder.Reset();
+	FlakeCopies.Reset();
+	FlakeSide = FlakePerBox = 0;
+	if (Side <= 0)
 	{
 		return;
 	}
 
-	//the effect whose renderer is changed
-	const UNiagaraSystem* Changed = nullptr;
-	if (bSwap)
+	UStaticMesh* Mesh = LoadObject<UStaticMesh>(nullptr, WinterGame::ModSnowflakeMesh, nullptr, LOAD_NoWarn | LOAD_Quiet);
+	if (!Flakes)
 	{
-		UNiagaraSystem* System = LoadObject<UNiagaraSystem>(nullptr, SnowfallSystemPath, nullptr, LOAD_NoWarn | LOAD_Quiet);
-		UMaterialInterface* Ours = LoadObject<UMaterialInterface>(nullptr, WinterGame::ModSnowflakeMaterial, nullptr, LOAD_NoWarn | LOAD_Quiet);
-		UMaterialInstanceDynamic* Material = (System && Ours) ? UMaterialInstanceDynamic::Create(Ours, GetTransientPackage()) : nullptr;
-		if (Material)
+		if (UMaterialInterface* Parent = LoadObject<UMaterialInterface>(nullptr, WinterGame::ModSnowflakeMaterial, nullptr, LOAD_NoWarn | LOAD_Quiet))
 		{
-			for (const FNiagaraEmitterHandle& Handle : System->GetEmitterHandles())
+			Flakes.Reset(UMaterialInstanceDynamic::Create(Parent, GetTransientPackage()));
+			//new material: hand the maps over
+			if (Flakes && RoofTexture.IsValid())
 			{
-				const FVersionedNiagaraEmitterData* Data = Handle.GetEmitterData();
-				if (!Data)
-				{
-					continue;
-				}
-				for (UNiagaraRendererProperties* Renderer : Data->GetRenderers())
-				{
-					UNiagaraSpriteRendererProperties* Sprite = Cast<UNiagaraSpriteRendererProperties>(Renderer);
-					if (Sprite && Sprite->Material && Sprite->Material->GetPathName() == WinterGame::SnowflakeMaterial)
-					{
-						GameFlakes.Reset(Sprite->Material);
-						Sprite->Material = Material;
-						SwappedRenderers.Add(Sprite);
-					}
-				}
+				Flakes->SetTextureParameterValue(FlakeRoofParameter, RoofTexture.Get());
+			}
+			if (Flakes && TerrainTexture.IsValid())
+			{
+				Flakes->SetTextureParameterValue(FlakeTerrainParameter, TerrainTexture.Get());
 			}
 		}
-		if (SwappedRenderers.IsEmpty())
-		{
-			if (!bWarnedFlakes)
-			{
-				bWarnedFlakes = true;
-				UE_LOG(LogWinterFactory, Warning, TEXT("Cover: the snowfall's flake renderer was not found (effect %s, our material %s): the flakes fall through roofs"),
-					System ? TEXT("ok") : TEXT("MISSING"), Ours ? TEXT("ok") : TEXT("MISSING"));
-			}
-			return;
-		}
-		Flakes.Reset(Material);
-		SetCoverTextures(RoofTexture.Get(), TerrainTexture.Get());
-		Changed = System;
 	}
-	else
+	if (!Mesh || !Flakes)
 	{
-		for (const TWeakObjectPtr<UNiagaraSpriteRendererProperties>& Weak : SwappedRenderers)
+		if (!bWarnedFlakes)
 		{
-			UNiagaraSpriteRendererProperties* Sprite = Weak.Get();
-			if (Sprite && Sprite->Material == Flakes.Get())
-			{
-				Sprite->Material = GameFlakes.Get();
-				Changed = Sprite->GetTypedOuter<UNiagaraSystem>();
-			}
+			bWarnedFlakes = true;
+			UE_LOG(LogWinterFactory, Warning, TEXT("Snowfall: flake mesh or material missing, no snow falls"));
 		}
-		SwappedRenderers.Reset();
-		Flakes.Reset();
-		GameFlakes.Reset();
+		return;
 	}
 
-	//mod's and the game's
-	for (TObjectIterator<UNiagaraComponent> It; It; ++It)
+	Holder = Owner.SpawnActor<AActor>();
+	if (!Holder)
 	{
-		const UWorld* Where = It->GetWorld();
-		if (Changed && It->GetAsset() == Changed && Where && !Where->bIsTearingDown)
+		return;
+	}
+	USceneComponent* Root = NewObject<USceneComponent>(Holder);
+	Root->SetMobility(EComponentMobility::Movable);
+	Holder->SetRootComponent(Root);
+	Root->RegisterComponent();
+	FlakeHolder = Holder;
+	FlakeSide = Side;
+	FlakePerBox = PerBox;
+
+	const double Width = 2.0 * BoxHalfCm;
+	const double Middle = 0.5 * (Side - 1);
+	for (int32 Box = 0; Box < Side * Side; ++Box)
+	{
+		for (int32 Number = 0; Number < PerBox; ++Number)
 		{
-			const bool bActive = It->IsActive();
-			It->DestroyInstanceNotComponent();
-			if (bActive)
-			{
-				It->Activate(true);
-			}
+			UStaticMeshComponent* Copy = NewObject<UStaticMeshComponent>(Holder);
+			Copy->SetMobility(EComponentMobility::Movable);
+			Copy->SetStaticMesh(Mesh);
+			Copy->SetMaterial(0, Flakes.Get());
+			Copy->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+			Copy->SetCanEverAffectNavigation(false);
+			Copy->CastShadow = false;
+			Copy->bAffectDistanceFieldLighting = false;
+			Copy->bAffectDynamicIndirectLighting = false;
+			Copy->bVisibleInRayTracing = false;
+			Copy->bReceivesDecals = false;
+			Copy->SetupAttachment(Root);
+			Copy->SetRelativeLocation(FVector((Box % Side - Middle) * Width, (Box / Side - Middle) * Width, 0.0));
+			Copy->SetCustomPrimitiveDataFloat(0, static_cast<float>(Number));
+			Copy->SetCustomPrimitiveDataFloat(1, static_cast<float>(Box * CopiesMost + Number));
+			Copy->RegisterComponent();
+			FlakeCopies.Add(Copy);
 		}
 	}
 }
@@ -1650,48 +1832,31 @@ void FWinterSnowfall::SwapFlakes(const bool bSwap)
 //snowfall + snowdrift
 void FWinterSnowfall::UpdateEffects(UWorld& Owner)
 {
-	SwapFlakes(Falls() && Current.bSnowfallCover);
-
 	//menu has one box
 	const int32 Side = IsMenuWorld(Owner) ? 1 : SnowSide(Current.SnowfallRange);
-	while (SnowfallComponents.Num() > Side * Side)
-	{
-		UNiagaraComponent* Extra = SnowfallComponents.Pop().Get();
-		if (Extra && IsValid(Extra))
-		{
-			Extra->DestroyComponent();
-		}
-	}
-	SnowfallComponents.SetNum(Side * Side);
-
-	for (TWeakObjectPtr<UNiagaraComponent>& Slot : SnowfallComponents)
-	{
-		UNiagaraComponent* Snowfall = EnsureEffect(Owner, Slot, SnowfallSystemPath, TEXT("Snowfall"), Falls(), bWarnedAsset);
-		if (!Snowfall)
-		{
-			continue;
-		}
-		//scale effect to screen
-		if (GEngine && GEngine->GameViewport)
-		{
-			FVector2D ViewportSize = FVector2D::ZeroVector;
-			GEngine->GameViewport->GetViewportSize(ViewportSize);
-			Snowfall->SetVariableVec2(FName(TEXT("ScreenRES")), ViewportSize);
-		}
-
-		const FVector Scale(Current.SnowSize);
-		if (!Snowfall->GetRelativeScale3D().Equals(Scale, 1e-3))
-		{
-			Snowfall->SetRelativeScale3D(Scale);
-		}
-	}
+	UpdateSnowfall(Owner, Falls() ? Side : 0);
 
 	//snow drift
+	const UNiagaraComponent* Before = DriftComponent.Get();
 	if (UNiagaraComponent* Drift = EnsureEffect(Owner, DriftComponent, DriftSystemPath, TEXT("Snow drift"), Current.bSnowDrift && Presence > 0.0f, bWarnedDriftAsset))
 	{
-		Drift->SetVariableLinearColor(FName(TEXT("Linear Color")), DriftColor);
-		Drift->SetVariableFloat(FName(TEXT("WindIntensity")), Current.DriftAmount * DriftScale * DriftCover * Presence);
-		Drift->SetVariableFloat(FName(TEXT("RainAlpha")), 0.0f);
+		//a new effect is told everything
+		const bool bNew = Drift != Before;
+		if (bNew || !LastDriftColor.Equals(DriftColor, 1e-4f))
+		{
+			Drift->SetVariableLinearColor(FName(TEXT("Linear Color")), DriftColor);
+			LastDriftColor = DriftColor;
+		}
+		const float Wind = Current.DriftAmount * DriftScale * DriftCover * Presence;
+		if (bNew || !FMath::IsNearlyEqual(Wind, LastDriftWind, 1e-4f))
+		{
+			Drift->SetVariableFloat(FName(TEXT("WindIntensity")), Wind);
+			LastDriftWind = Wind;
+		}
+		if (bNew)
+		{
+			Drift->SetVariableFloat(FName(TEXT("RainAlpha")), 0.0f);
+		}
 		const bool bShowDrift = DriftCover > DriftHideBelow;
 		if (Drift->IsVisible() != bShowDrift)
 		{

@@ -186,6 +186,18 @@ public:
     UPROPERTY(BlueprintReadWrite)
     float SnowfallRange{};
 
+    UPROPERTY(BlueprintReadWrite)
+    float SnowFallWind{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool SnowfallWhite{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool SnowfallShift{};
+
+    UPROPERTY(BlueprintReadWrite)
+    bool GlassSnow{};
+
     /* Retrieves active configuration value and returns object of this struct containing it */
     static FWinterFactory_ConfigurationStruct GetActiveConfig(UObject* WorldContext) {
         FWinterFactory_ConfigurationStruct ConfigStruct{};

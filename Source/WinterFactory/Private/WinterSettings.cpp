@@ -27,6 +27,7 @@ namespace
 		{ TEXT("FootprintSeconds"), 10.0f, 300.0f },
 		{ TEXT("SnowAmount"), 0.0f, 20.0f },
 		{ TEXT("SnowfallRange"), 5.0f, 35.0f },
+		{ TEXT("SnowfallWind"), 0.0f, 4.0f },
 		{ TEXT("DriftAmount"), 0.0f, 10.0f },
 		{ TEXT("WindBoost"), 0.0f, 5.0f },
 		{ TEXT("AuroraBoost"), 1.0f, 10.0f },

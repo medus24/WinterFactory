@@ -3,9 +3,17 @@
 #include "CoreMinimal.h"
 #include "CoreGlobals.h"
 #include "Modules/ModuleManager.h"
+#include "UObject/ObjectKey.h"
 
 class UWorld;
+class ULevel;
 class USceneCaptureComponent;
+class AActor;
+class AFGCharacterPlayer;
+class AFGCreature;
+class AFGVehicle;
+class AFGItemPickup;
+class AFGBuildableFactory;
 
 //log channel
 DECLARE_LOG_CATEGORY_EXTERN(LogWinterFactory, Log, All);
@@ -19,6 +27,12 @@ public:
 };
 
 //game assets
+//cover is looked at again this long after the maps start (updates are 1/4 s: 5, 15, 60 s)
+inline bool WinterSettleCheck(const int32 Update)
+{
+	return Update == 20 || Update == 60 || Update == 240;
+}
+
 namespace WinterGame
 {
 	//weather
@@ -43,8 +57,6 @@ namespace WinterGame
 	inline const TCHAR* const TerrainOverProperty = TEXT("OverCapture");
 	inline const TCHAR* const TerrainEmptyProperty = TEXT("mDisabledTileTextureFallBack");
 	constexpr float TerrainCaptureZ = 40000.0f;
-	//the material of the snowfall's flakes
-	inline const TCHAR* const SnowflakeMaterial = TEXT("/Game/FactoryGame/Events/Christmas/Snow/M_Snow.M_Snow");
 
 	//player snow
 	inline const TCHAR* const PlayerBodyProperty = TEXT("mMesh3P");
@@ -105,7 +117,9 @@ namespace WinterGame
 	//custom assets
 	inline const TCHAR* const ModCollection = TEXT("/WinterFactory/Materials/MPC_Winter.MPC_Winter");
 	inline const TCHAR* const ModFogMaterial = TEXT("/WinterFactory/Materials/M_WinterOverlay.M_WinterOverlay");
+	inline const TCHAR* const ModGlassSnowMaterial = TEXT("/WinterFactory/Materials/M_SnowGlass.M_SnowGlass");
 	inline const TCHAR* const ModSnowflakeMaterial = TEXT("/WinterFactory/Materials/M_SnowFlake.M_SnowFlake");
+	inline const TCHAR* const ModSnowflakeMesh = TEXT("/WinterFactory/Materials/SM_SnowFlakes.SM_SnowFlakes");
 	inline const TCHAR* const ModPatternDiffMaterial = TEXT("/WinterFactory/Materials/M_PatternDiff.M_PatternDiff");
 	inline const TCHAR* const ModImprintStampMaterial = TEXT("/WinterFactory/Materials/M_ImprintStamp.M_ImprintStamp");
 	inline const TCHAR* const ModImprintFarMaterial = TEXT("/WinterFactory/Materials/M_ImprintFar.M_ImprintFar");
@@ -133,15 +147,59 @@ namespace WinterCamera
 //through ShowFlagSettings, else reset
 void WinterSwitchOff(USceneCaptureComponent& Camera, TConstArrayView<const TCHAR*> Features);
 
-//one heavy job per frame
-inline bool WinterTakeFrame()
+//where an instance is, without building its full transform
+template <typename TMatrix>
+inline FVector WinterInstanceLocation(const TMatrix& InstMatrix, const FTransform& CompTransform, const bool bCompIdentity)
 {
-	static uint64 Taken = MAX_uint64;
-	if (Taken == GFrameCounter)
+	FVector Loc(InstMatrix.M[3][0], InstMatrix.M[3][1], InstMatrix.M[3][2]);
+	return bCompIdentity ? Loc : CompTransform.TransformPosition(Loc);
+}
+
+//heavy work shares each frame, highest first
+enum class EWinterWork : uint8
+{
+	CoverPictures,    //roof maps
+	PatternPictures,
+	Marks,            //building marks
+	Shapes,           //roof shape copies
+	PatternCopies,
+	Natural,          //plain snow tags
+	Foliage,
+	Footprints,       //last, needed least
+	Count,
+};
+
+//shares of a frame, out of 100
+namespace WinterShare
+{
+	constexpr int32 WholeFrame = 100;
+	constexpr int32 Picture = WholeFrame;
+	constexpr int32 FarFootprints = 50;
+	constexpr int32 ShapeCopy = 50;
+	constexpr int32 PatternCopy = 50;
+	constexpr int32 NaturalTag = 33;
+	constexpr int32 Foliage = 16;
+	constexpr int32 LightweightMark = 12;
+	constexpr int32 Mark = 3;
+}
+
+//is there room, a refusal keeps room in the next frame
+bool WinterAskFrame(EWinterWork Work, int32 Share);
+//what was used of this frame
+void WinterUseFrame(int32 Share);
+
+//search time already spent this frame
+void WinterSpentTime(double Seconds);
+double WinterTimeSpent();
+
+//both at once
+inline bool WinterTakeFrame(EWinterWork Work, int32 Share)
+{
+	if (!WinterAskFrame(Work, Share))
 	{
 		return false;
 	}
-	Taken = GFrameCounter;
+	WinterUseFrame(Share);
 	return true;
 }
 
@@ -152,6 +210,118 @@ namespace WinterTuning
 	constexpr float MoverRayLength = 30000.0f;
 }
 
+
+//tracked actors per world (avoids repeated ForEachObjectOfClass scans)
+class WINTERFACTORY_API FWinterActorCache
+{
+public:
+	~FWinterActorCache();
+
+	void Start(UWorld& InWorld);
+	void Stop();
+
+	const TArray<TWeakObjectPtr<AFGCharacterPlayer>>& GetPlayers();
+	const TArray<TWeakObjectPtr<AFGCreature>>& GetCreatures();
+	const TArray<TWeakObjectPtr<AFGVehicle>>& GetVehicles();
+	const TArray<TWeakObjectPtr<AFGItemPickup>>& GetItemPickups();
+	const TArray<TWeakObjectPtr<AFGBuildableFactory>>& GetFactories();
+
+private:
+	void OnActorSpawned(AActor* Actor);
+	void OnActorDestroyed(AActor* Actor);
+	void OnLevelAdded(ULevel* Level, UWorld* World);
+	void TrackActor(AActor* Actor);
+
+	template <typename TActor>
+	struct TCacheBucket
+	{
+		TArray<TWeakObjectPtr<TActor>> Items;
+		TMap<FObjectKey, int32> Indices;
+
+		void Add(TActor* Actor)
+		{
+			const FObjectKey Key(Actor);
+			if (!Indices.Contains(Key))
+			{
+				Indices.Add(Key, Items.Add(Actor));
+			}
+		}
+
+		void Remove(const AActor* Actor)
+		{
+			const FObjectKey Key(Actor);
+			const int32* Found = Indices.Find(Key);
+			if (!Found)
+			{
+				return;
+			}
+			const int32 Idx = *Found;
+			const int32 Last = Items.Num() - 1;
+			if (Idx != Last)
+			{
+				Items[Idx] = Items[Last];
+				if (const TActor* Moved = Items[Idx].Get())
+				{
+					Indices.Add(FObjectKey(Moved), Idx);
+				}
+			}
+			Items.Pop(EAllowShrinking::No);
+			Indices.Remove(Key);
+		}
+
+		void Prune()
+		{
+			bool bAnyStale = false;
+			for (const TWeakObjectPtr<TActor>& Weak : Items)
+			{
+				const TActor* Actor = Weak.Get();
+				if (!Actor || !IsValid(Actor))
+				{
+					bAnyStale = true;
+					break;
+				}
+			}
+			if (!bAnyStale)
+			{
+				return;
+			}
+			Items.RemoveAllSwap([](const TWeakObjectPtr<TActor>& Weak)
+			{
+				const TActor* Actor = Weak.Get();
+				return !Actor || !IsValid(Actor);
+			}, EAllowShrinking::No);
+			Indices.Reset();
+			Indices.Reserve(Items.Num());
+			for (int32 Index = 0; Index < Items.Num(); ++Index)
+			{
+				if (const TActor* Actor = Items[Index].Get())
+				{
+					Indices.Add(FObjectKey(Actor), Index);
+				}
+			}
+		}
+
+		void Reset()
+		{
+			Items.Reset();
+			Indices.Reset();
+		}
+	};
+
+	template <typename TActor>
+	static void SeedBucket(UWorld& InWorld, TCacheBucket<TActor>& Bucket);
+
+	TWeakObjectPtr<UWorld> WorldPtr;
+	FDelegateHandle SpawnHandle;
+	FDelegateHandle DestroyHandle;
+	FDelegateHandle LevelAddedHandle;
+
+	TCacheBucket<AFGCharacterPlayer> Players;
+	TCacheBucket<AFGCreature> Creatures;
+	TCacheBucket<AFGVehicle> Vehicles;
+	TCacheBucket<AFGItemPickup> ItemPickups;
+	TCacheBucket<AFGBuildableFactory> Factories;
+};
 
 //start check
 namespace WinterAssumptions

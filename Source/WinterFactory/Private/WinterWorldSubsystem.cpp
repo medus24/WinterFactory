@@ -42,8 +42,12 @@ void UWinterWorldSubsystem::Deinitialize()
 
 	//stop every feature
 	SnowDecal.Shutdown();
+	SnowDecal.SetActorCache(nullptr);
 	GroundMap.Stop();
+	GroundMap.SetActorCache(nullptr);
 	Imprints.Stop();
+	Imprints.SetActorCache(nullptr);
+	ActorCache.Stop();
 	PatternMask.Stop();
 	RainMap.Stop();
 	WallMap.Stop();
@@ -76,9 +80,16 @@ void UWinterWorldSubsystem::OnWorldBeginPlay(UWorld& InWorld)
 	};
 
 	//first apply
+	ActorCache.Start(InWorld);
+	SnowDecal.SetActorCache(&ActorCache);
+	GroundMap.SetActorCache(&ActorCache);
+	Imprints.SetActorCache(&ActorCache);
 	CheckTicks = 0;
 	bAssumptionsChecked = false;
 	ApplySettings(FWinterSettings::Read(&InWorld));
+	//before the player looks around
+	RainMap.AfterLoad();
+	WallMap.AfterLoad();
 
 	//building shapes changed
 	if (URainOcclusionWorldSubsystem* Occlusion = InWorld.GetSubsystem<URainOcclusionWorldSubsystem>())
@@ -113,10 +124,15 @@ void UWinterWorldSubsystem::OnRainShapesChanged()
 //periodic check
 bool UWinterWorldSubsystem::CheckSettings(float /*one frame only*/)
 {
-	const FWinterSettings Current = FWinterSettings::Read(GetWorld());
-	if (Current != AppliedSettings)
+	//settings every second time
+	bReadSettings = !bReadSettings;
+	if (bReadSettings)
 	{
-		ApplySettings(Current);
+		const FWinterSettings Current = FWinterSettings::Read(GetWorld());
+		if (Current != AppliedSettings)
+		{
+			ApplySettings(Current);
+		}
 	}
 
 	//refresh marks
@@ -143,12 +159,17 @@ bool UWinterWorldSubsystem::CheckSettings(float /*one frame only*/)
 		SnowDecal.SetGroundTextures(Imprints.GetTexture(0), Imprints.GetTexture(1), Imprints.GetFarTexture(), GroundMap.GetHeatTexture(), PatternMask.GetFarTexture(), PatternMask.GetNearTexture());
 	}
 
+	if (GetWorld())
+	{
+		SnowDecal.KeepPaused(*GetWorld());
+	}
+
 	//weather
 	Weather.Refresh();
 	//winter has faded out, or is coming back
 	if (Weather.IsWinterAway() != bWinterAway)
 	{
-		ApplySettings(Current);
+		ApplySettings(AppliedSettings);
 	}
 	Snowfall.SetWeather(Weather.GetWeatherName());
 	Snowfall.Refresh();
@@ -181,7 +202,7 @@ void UWinterWorldSubsystem::ApplySettings(const FWinterSettings& NewSettings)
 		Weather.Stop();
 	}
 
-	//weather not listed: stop everything
+	//weather not listed: nothing runs
 	const bool bAway = Weather.IsWinterAway();
 	bWinterAway = bAway;
 	const bool bWinter = World && NewSettings.bEnabled && !bAway;
@@ -193,6 +214,7 @@ void UWinterWorldSubsystem::ApplySettings(const FWinterSettings& NewSettings)
 	//features
 	if (bWinter)
 	{
+		ActorCache.Start(*World);
 		if (!Overlay.IsRunning())
 		{
 			Overlay.Start(*World, NewSettings);
@@ -250,6 +272,8 @@ void UWinterWorldSubsystem::ApplySettings(const FWinterSettings& NewSettings)
 			SnowDecal.Start(*World, NewSettings);
 		}
 		SnowDecal.SetCoverTextures(RainMap);
+		//its material comes from the decal
+		StencilMarker.SetGlass(SnowDecal.GetGlassMaterial());
 
 		//footprints
 		if (NewSettings.bFootprints)
@@ -267,16 +291,26 @@ void UWinterWorldSubsystem::ApplySettings(const FWinterSettings& NewSettings)
 	}
 	else
 	{
-		//switched off or away - everything gone
+		//away keeps the marks for next time, switched off removes all
+		const bool bKeep = World && NewSettings.bEnabled;
 		Overlay.Stop();
-		StencilMarker.Stop();
+		if (bKeep)
+		{
+			StencilMarker.Pause(NewSettings);
+			SnowDecal.Pause();
+		}
+		else
+		{
+			StencilMarker.Stop();
+			SnowDecal.Stop();
+		}
 		Fog.Stop();
 		RainMap.Stop();
 		WallMap.Stop();
-		SnowDecal.Stop();
 		PatternMask.Stop();
 		GroundMap.Stop();
 		Imprints.Stop();
+		ActorCache.Stop();
 	}
 }
 

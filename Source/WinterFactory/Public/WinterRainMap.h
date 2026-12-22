@@ -29,11 +29,14 @@ public:
 	//stop
 	void Stop();
 
+	//the world just loaded: the first cover is built at once
+	void AfterLoad() { bLoading = true; }
+
 	//range in cm
 	void Update(float Range);
 
 	//building shapes changed
-	void MarkShapesChanged() { bShapesStale = true; }
+	void MarkShapesChanged() { bShapesStale = true; bRoofShapesDirty = true; }
 
 	//flake textures
 	UTexture* GetRoofMap() const;
@@ -44,8 +47,14 @@ public:
 	UTexture* GetGroundTile(int32 Index) const;
 
 private:
-	//only fills while it rains
-	void FillRoofMap(UWorld& Owner);
+	//only fills while it rains (or when moved/dirty/heartbeat)
+	void FillRoofMap(UWorld& Owner, const FVector& Where);
+
+	//cached rain subsystem + reflection handles
+	UObject* GetRainRendering(const UWorld& Owner);
+	void EnsureRainReflection(UClass* Class);
+	bool ReadRainCached(UObject& Rain, float& OutIntensity);
+	bool WriteRainCached(UObject& Rain, UWorld& Owner, float Intensity);
 
 	//the game's capture of that map
 	void FindCapture(UWorld& Owner);
@@ -83,6 +92,8 @@ private:
 	//all building shapes
 	FWinterRainShapes Shapes;
 	bool bShapesStale = true;
+	bool bRecheck = false;                //after loading
+	bool bLoading = false;                //nothing rationed yet
 
 	//four tiles, +x bit 0, +y bit 1
 	TStrongObjectPtr<UTexture2D> GroundTiles[4];
@@ -98,7 +109,36 @@ private:
 	int32 Updates = 0;
 	bool bWarned = false;
 	bool bFillDue = false;       //the game's building map is to be filled
+	bool bRoofShapesDirty = true;
+	bool bFillLocationValid = false;
+	FVector LastFillLocation = FVector::ZeroVector;
+	double LastFillTime = -100.0;
 	float WideRange = 0.0f;      //0 = not asked yet
 	FTSTicker::FDelegateHandle JobHandle;
 	FDelegateHandle PostTickHandle;
+
+	//cached reflection handles (reset on Stop)
+	TWeakObjectPtr<UObject> CachedRainSubsystem;
+	TWeakObjectPtr<UClass> CachedRainClass;
+	class UFunction* CachedRainIntensityFn = nullptr;
+	class UFunction* CachedSetRainIntensityFn = nullptr;
+	const class FObjectPropertyBase* CachedSetRainContextProp = nullptr;
+	const class FFloatProperty* CachedSetRainValueProp = nullptr;
+
+	mutable TWeakObjectPtr<UClass> CachedTerrainClass;
+	mutable class UFunction* CachedTerrainLookupFn = nullptr;
+	mutable const class FFloatProperty* CachedTerrainCellProp = nullptr;
+	mutable const class FFloatProperty* CachedTerrainOverProp = nullptr;
+	mutable const class FObjectProperty* CachedTerrainEmptyProp = nullptr;
+	mutable const class FStructProperty* CachedTerrainFromProp = nullptr;
+	mutable const class FStructProperty* CachedTerrainCentreProp = nullptr;
+	mutable const class FObjectProperty* CachedTerrainResultProp = nullptr;
+
+	//MPC dirty cache
+	bool bMpcPushed = false;
+	FLinearColor LastRoofCentre = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
+	FLinearColor LastRoofAxes = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
+	FLinearColor LastTerrain = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
+	FLinearColor LastWide = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
+	FLinearColor LastGrid = FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
 };

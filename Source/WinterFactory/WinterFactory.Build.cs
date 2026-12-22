@@ -28,7 +28,7 @@ public class WinterFactory : ModuleRules
 			"GameplayTasks",
 			"SlateCore", "Slate", "UMG",
 			//"InstancedSplines",
-			"RenderCore", "RHI",
+			"RenderCore", "RHI", "Renderer",
 			"CinematicCamera",
 			"Foliage",
 			"Niagara",

@@ -63,48 +63,68 @@ namespace
 		return true;
 	}
 
-	//game's rain rendering
-	UObject* RainRendering(const UWorld& Owner)
-	{
-		UClass* Class = FindObject<UClass>(nullptr, WinterGame::RainRenderingClass);
-		return Class && Class->IsChildOf(UWorldSubsystem::StaticClass()) ? Owner.GetSubsystemBase(Class) : nullptr;
-	}
+}
 
-	bool ReadRain(UObject& Rain, float& OutIntensity)
+//lookups kept between calls
+UObject* FWinterRainMap::GetRainRendering(const UWorld& Owner)
+{
+	if (UObject* Cached = CachedRainSubsystem.Get())
 	{
-		UFunction* Function = Rain.FindFunction(FName(WinterGame::RainIntensityFunction));
-		if (!Function || Function->ParmsSize != sizeof(float))
-		{
-			return false;
-		}
-		Rain.ProcessEvent(Function, &OutIntensity);
-		return true;
+		return Cached;
 	}
+	UClass* Class = FindObject<UClass>(nullptr, WinterGame::RainRenderingClass);
+	UObject* Subsystem = (Class && Class->IsChildOf(UWorldSubsystem::StaticClass())) ? Owner.GetSubsystemBase(Class) : nullptr;
+	if (Subsystem)
+	{
+		CachedRainSubsystem = Subsystem;
+	}
+	return Subsystem;
+}
 
-	bool WriteRain(UObject& Rain, UWorld& Owner, const float Intensity)
+void FWinterRainMap::EnsureRainReflection(UClass* Class)
+{
+	if (!Class || CachedRainClass.Get() == Class)
 	{
-		UFunction* Function = Rain.FindFunction(FName(WinterGame::SetRainIntensityFunction));
-		if (!Function)
-		{
-			return false;
-		}
-		FStructOnScope Arguments(Function);
-		FObjectPropertyBase* Context = nullptr;
-		FFloatProperty* Value = nullptr;
-		for (TFieldIterator<FProperty> It(Function); It; ++It)
-		{
-			Context = Context ? Context : CastField<FObjectPropertyBase>(*It);
-			Value = Value ? Value : CastField<FFloatProperty>(*It);
-		}
-		if (!Context || !Value)
-		{
-			return false;
-		}
-		Context->SetObjectPropertyValue_InContainer(Arguments.GetStructMemory(), &Owner);
-		Value->SetPropertyValue_InContainer(Arguments.GetStructMemory(), Intensity);
-		Rain.ProcessEvent(Function, Arguments.GetStructMemory());
-		return true;
+		return;
 	}
+	CachedRainClass = Class;
+	CachedRainIntensityFn = Class->FindFunctionByName(FName(WinterGame::RainIntensityFunction));
+	CachedSetRainIntensityFn = Class->FindFunctionByName(FName(WinterGame::SetRainIntensityFunction));
+	CachedSetRainContextProp = nullptr;
+	CachedSetRainValueProp = nullptr;
+	if (CachedSetRainIntensityFn)
+	{
+		for (TFieldIterator<FProperty> It(CachedSetRainIntensityFn); It; ++It)
+		{
+			CachedSetRainContextProp = CachedSetRainContextProp ? CachedSetRainContextProp : CastField<FObjectPropertyBase>(*It);
+			CachedSetRainValueProp = CachedSetRainValueProp ? CachedSetRainValueProp : CastField<FFloatProperty>(*It);
+		}
+	}
+}
+
+bool FWinterRainMap::ReadRainCached(UObject& Rain, float& OutIntensity)
+{
+	EnsureRainReflection(Rain.GetClass());
+	if (!CachedRainIntensityFn || CachedRainIntensityFn->ParmsSize != sizeof(float))
+	{
+		return false;
+	}
+	Rain.ProcessEvent(CachedRainIntensityFn, &OutIntensity);
+	return true;
+}
+
+bool FWinterRainMap::WriteRainCached(UObject& Rain, UWorld& Owner, const float Intensity)
+{
+	EnsureRainReflection(Rain.GetClass());
+	if (!CachedSetRainIntensityFn || !CachedSetRainContextProp || !CachedSetRainValueProp)
+	{
+		return false;
+	}
+	FStructOnScope Arguments(CachedSetRainIntensityFn);
+	CachedSetRainContextProp->SetObjectPropertyValue_InContainer(Arguments.GetStructMemory(), &Owner);
+	CachedSetRainValueProp->SetPropertyValue_InContainer(Arguments.GetStructMemory(), Intensity);
+	Rain.ProcessEvent(CachedSetRainIntensityFn, Arguments.GetStructMemory());
+	return true;
 }
 
 FWinterRainMap::~FWinterRainMap()
@@ -124,7 +144,13 @@ void FWinterRainMap::Start(UWorld& InWorld)
 	bWarned = false;
 	bWideStale = true;
 	bShapesStale = true;
+	bRecheck = false;
+	bLoading = false;
 	bFillDue = false;
+	bRoofShapesDirty = true;
+	bFillLocationValid = false;
+	LastFillLocation = FVector::ZeroVector;
+	LastFillTime = -100.0;
 	WideRange = 0.0f;
 	PostTickHandle = FWorldDelegates::OnWorldPostActorTick.AddRaw(this, &FWinterRainMap::OnPostActorTick);
 	JobHandle = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FWinterRainMap::RunJobs), 0.0f);
@@ -175,6 +201,26 @@ void FWinterRainMap::Stop()
 	Capture.Reset();
 	World.Reset();
 	bRunning = false;
+	bFillDue = false;
+	bRoofShapesDirty = true;
+	bFillLocationValid = false;
+	LastFillLocation = FVector::ZeroVector;
+	LastFillTime = -100.0;
+	bMpcPushed = false;
+	CachedRainSubsystem.Reset();
+	CachedRainClass.Reset();
+	CachedRainIntensityFn = nullptr;
+	CachedSetRainIntensityFn = nullptr;
+	CachedSetRainContextProp = nullptr;
+	CachedSetRainValueProp = nullptr;
+	CachedTerrainClass.Reset();
+	CachedTerrainLookupFn = nullptr;
+	CachedTerrainCellProp = nullptr;
+	CachedTerrainOverProp = nullptr;
+	CachedTerrainEmptyProp = nullptr;
+	CachedTerrainFromProp = nullptr;
+	CachedTerrainCentreProp = nullptr;
+	CachedTerrainResultProp = nullptr;
 }
 
 UTexture* FWinterRainMap::GetRoofMap() const
@@ -212,8 +258,20 @@ void FWinterRainMap::Update(const float Range)
 	bFillDue |= Updates % FillEvery == 0;
 	FindTerrainTile(*Owner, Where);
 	FindGroundTiles(*Owner, Where);
+	//things still arriving after a load can be missed: all of it once more
+	const bool bSettle = WinterSettleCheck(Updates);
+	bRecheck |= bSettle;
+	//nothing found by then: spread over frames from here
+	bLoading &= !bSettle;
 	if (!Shapes.IsBusy())
 	{
+		if (bRecheck)
+		{
+			bRecheck = false;
+			Shapes.Forget();
+			bWideStale = true;
+			bRoofShapesDirty = true;
+		}
 		Shapes.Begin(*Owner, FVector2D(Where.X, Where.Y), 0.5f * WideWidth(Range) + WideStep, bShapesStale);
 		//no list: watch the meshes
 		bWideStale |= bShapesStale && !Shapes.IsAvailable();
@@ -234,19 +292,28 @@ bool FWinterRainMap::RunJobs(float /*DeltaTime*/)
 	}
 	if (bFillDue)
 	{
-		FillRoofMap(*Owner);
+		FillRoofMap(*Owner, Where);
 	}
 	UpdateWideMap(*Owner, Where, WideRange);
 	return true;
 }
 
 //fake a little rain to update the game's map
-void FWinterRainMap::FillRoofMap(UWorld& Owner)
+void FWinterRainMap::FillRoofMap(UWorld& Owner, const FVector& Where)
 {
+	const double Now = FPlatformTime::Seconds();
+	const bool bMoved = !bFillLocationValid || FVector::DistSquared(Where, LastFillLocation) > 200.0 * 200.0;
+	const bool bHeartbeat = (Now - LastFillTime) > 10.0;
+	if (!bRoofShapesDirty && !bMoved && !bHeartbeat)
+	{
+		bFillDue = false;
+		return;
+	}
+
 	URainOcclusionWorldSubsystem* Occlusion = Owner.GetSubsystem<URainOcclusionWorldSubsystem>();
-	UObject* Rain = RainRendering(Owner);
+	UObject* Rain = GetRainRendering(Owner);
 	float Intensity = 0.0f;
-	if (!Occlusion || !Rain || !ReadRain(*Rain, Intensity))
+	if (!Occlusion || !Rain || !ReadRainCached(*Rain, Intensity))
 	{
 		if (!bWarned)
 		{
@@ -258,23 +325,33 @@ void FWinterRainMap::FillRoofMap(UWorld& Owner)
 		return;
 	}
 
+	const auto MarkFilled = [&]()
+	{
+		LastFillLocation = Where;
+		bFillLocationValid = true;
+		LastFillTime = Now;
+		bRoofShapesDirty = false;
+		bFillDue = false;
+	};
+
 	//it rains: the game does it itself
 	if (Intensity > 0.01f)
 	{
-		bFillDue = false;
+		MarkFilled();
 		return;
 	}
 
-	if (!WinterTakeFrame())
+	if (!WinterTakeFrame(EWinterWork::CoverPictures, WinterShare::Picture))
 	{
 		return;
 	}
 	bFillDue = false;
-	if (WriteRain(*Rain, Owner, FillIntensity))
+	if (WriteRainCached(*Rain, Owner, FillIntensity))
 	{
 		//private there, public in base
 		static_cast<FTickableGameObject*>(Occlusion)->Tick(0.0f);
-		WriteRain(*Rain, Owner, Intensity);
+		WriteRainCached(*Rain, Owner, Intensity);
+		MarkFilled();
 	}
 }
 
@@ -304,38 +381,41 @@ bool FWinterRainMap::LookUpTile(const FVector& Where, UTexture2D*& OutTile, FVec
 		return false;
 	}
 
-	const FFloatProperty* Cell = FindFProperty<FFloatProperty>(Manager->GetClass(), FName(WinterGame::TerrainCellProperty));
-	const FFloatProperty* Over = FindFProperty<FFloatProperty>(Manager->GetClass(), FName(WinterGame::TerrainOverProperty));
-	const FObjectProperty* Empty = FindFProperty<FObjectProperty>(Manager->GetClass(), FName(WinterGame::TerrainEmptyProperty));
-	UFunction* Lookup = Manager->FindFunction(FName(WinterGame::TerrainLookupFunction));
-	if (!Cell || !Over || !Lookup)
+	UClass* ManagerClass = Manager->GetClass();
+	if (CachedTerrainClass.Get() != ManagerClass)
+	{
+		CachedTerrainClass = ManagerClass;
+		CachedTerrainCellProp = FindFProperty<FFloatProperty>(ManagerClass, FName(WinterGame::TerrainCellProperty));
+		CachedTerrainOverProp = FindFProperty<FFloatProperty>(ManagerClass, FName(WinterGame::TerrainOverProperty));
+		CachedTerrainEmptyProp = FindFProperty<FObjectProperty>(ManagerClass, FName(WinterGame::TerrainEmptyProperty));
+		CachedTerrainLookupFn = ManagerClass->FindFunctionByName(FName(WinterGame::TerrainLookupFunction));
+		CachedTerrainFromProp = CachedTerrainLookupFn ? FindFProperty<FStructProperty>(CachedTerrainLookupFn, TEXT("WorldPosition")) : nullptr;
+		CachedTerrainCentreProp = CachedTerrainLookupFn ? FindFProperty<FStructProperty>(CachedTerrainLookupFn, TEXT("GridCellWPLocation")) : nullptr;
+		CachedTerrainResultProp = CachedTerrainLookupFn ? CastField<FObjectProperty>(CachedTerrainLookupFn->GetReturnProperty()) : nullptr;
+	}
+
+	if (!CachedTerrainCellProp || !CachedTerrainOverProp || !CachedTerrainLookupFn || !CachedTerrainFromProp || !CachedTerrainCentreProp || !CachedTerrainResultProp
+		|| CachedTerrainFromProp->GetElementSize() != sizeof(FVector) || CachedTerrainCentreProp->GetElementSize() != sizeof(FVector))
 	{
 		return false;
 	}
 
-	FStructOnScope Arguments(Lookup);
+	FStructOnScope Arguments(CachedTerrainLookupFn);
 	uint8* Memory = Arguments.GetStructMemory();
-	const FStructProperty* From = FindFProperty<FStructProperty>(Lookup, TEXT("WorldPosition"));
-	const FStructProperty* Centre = FindFProperty<FStructProperty>(Lookup, TEXT("GridCellWPLocation"));
-	const FObjectProperty* Result = CastField<FObjectProperty>(Lookup->GetReturnProperty());
-	if (!From || !Centre || !Result || From->GetElementSize() != sizeof(FVector) || Centre->GetElementSize() != sizeof(FVector))
-	{
-		return false;
-	}
-	*From->ContainerPtrToValuePtr<FVector>(Memory) = Where;
-	Manager->ProcessEvent(Lookup, Memory);
+	*CachedTerrainFromProp->ContainerPtrToValuePtr<FVector>(Memory) = Where;
+	Manager->ProcessEvent(CachedTerrainLookupFn, Memory);
 
-	OutEmpty = Empty ? Cast<UTexture2D>(Empty->GetObjectPropertyValue_InContainer(Manager)) : nullptr;
-	OutTile = Cast<UTexture2D>(Result->GetObjectPropertyValue_InContainer(Memory));
+	OutEmpty = CachedTerrainEmptyProp ? Cast<UTexture2D>(CachedTerrainEmptyProp->GetObjectPropertyValue_InContainer(Manager)) : nullptr;
+	OutTile = Cast<UTexture2D>(CachedTerrainResultProp->GetObjectPropertyValue_InContainer(Memory));
 	//the black tile stands for "nothing here"
 	if (!OutTile || OutTile == OutEmpty)
 	{
 		return false;
 	}
-	const FVector Found = *Centre->ContainerPtrToValuePtr<FVector>(Memory);
+	const FVector Found = *CachedTerrainCentreProp->ContainerPtrToValuePtr<FVector>(Memory);
 	OutCentre = FVector2D(Found.X, Found.Y);
-	OutCell = Cell->GetPropertyValue_InContainer(Manager);
-	OutSpan = OutCell + Over->GetPropertyValue_InContainer(Manager);
+	OutCell = CachedTerrainCellProp->GetPropertyValue_InContainer(Manager);
+	OutSpan = OutCell + CachedTerrainOverProp->GetPropertyValue_InContainer(Manager);
 	return true;
 }
 
@@ -487,7 +567,7 @@ void FWinterRainMap::UpdateWideMap(UWorld& Owner, const FVector& Where, const fl
 		return;
 	}
 	//camera moves with its picture
-	if (!WinterTakeFrame())
+	if (!WinterTakeFrame(EWinterWork::CoverPictures, WinterShare::Picture))
 	{
 		return;
 	}
@@ -520,7 +600,11 @@ void FWinterRainMap::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*TickType*
 	{
 		return;
 	}
-	bWideStale |= Shapes.Step(*Owner);
+	const bool bShapesStepped = Shapes.Step(*Owner, bLoading);
+	//the buildings are in
+	bLoading &= !bShapesStepped;
+	bWideStale |= bShapesStepped;
+	bRoofShapesDirty |= bShapesStepped;
 	UMaterialParameterCollection* Asset = Collection.Get();
 	if (!Asset)
 	{
@@ -549,10 +633,6 @@ void FWinterRainMap::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*TickType*
 		? FLinearColor(TerrainCentre.X, TerrainCentre.Y, TerrainSpan, WinterGame::TerrainCaptureZ)
 		: FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
 
-	Instance->SetVectorParameterValue(RoofCentreParameter, Centre);
-	Instance->SetVectorParameterValue(RoofAxesParameter, Axes);
-	Instance->SetVectorParameterValue(TerrainParameter, Terrain);
-
 	//ground maps
 	FLinearColor Wide(0.0f, 0.0f, 0.0f, 0.0f);
 	if (const USceneCaptureComponent2D* Own = WideCapture.Get())
@@ -564,7 +644,22 @@ void FWinterRainMap::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*TickType*
 		? FLinearColor(GroundCorner.X, GroundCorner.Y, GroundSpan, GroundCell)
 		: FLinearColor(0.0f, 0.0f, 0.0f, 0.0f);
 
-	Instance->SetVectorParameterValue(WideCentreParameter, Wide);
-	Instance->SetVectorParameterValue(GridParameter, Grid);
-	Instance->SetScalarParameterValue(TerrainZParameter, WinterGame::TerrainCaptureZ);
+	const auto SetVecIfChanged = [Instance, bInit = !bMpcPushed](const FName& ParamName, FLinearColor& CachedValue, const FLinearColor& NewValue)
+	{
+		if (bInit || !NewValue.Equals(CachedValue))
+		{
+			Instance->SetVectorParameterValue(ParamName, NewValue);
+			CachedValue = NewValue;
+		}
+	};
+	SetVecIfChanged(RoofCentreParameter, LastRoofCentre, Centre);
+	SetVecIfChanged(RoofAxesParameter, LastRoofAxes, Axes);
+	SetVecIfChanged(TerrainParameter, LastTerrain, Terrain);
+	SetVecIfChanged(WideCentreParameter, LastWide, Wide);
+	SetVecIfChanged(GridParameter, LastGrid, Grid);
+	if (!bMpcPushed)
+	{
+		Instance->SetScalarParameterValue(TerrainZParameter, WinterGame::TerrainCaptureZ);
+		bMpcPushed = true;
+	}
 }

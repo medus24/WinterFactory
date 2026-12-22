@@ -16,7 +16,6 @@ class AFGSkySphere;
 class UMaterialInstanceDynamic;
 class UMaterialParameterCollectionInstance;
 class UNiagaraComponent;
-class UNiagaraSpriteRendererProperties;
 class UTexture;
 
 //overlay (far snow)
@@ -246,6 +245,8 @@ private:
 };
 
 //snowfall
+class UStaticMeshComponent;
+
 class WINTERFACTORY_API FWinterSnowfall
 {
 public:
@@ -311,8 +312,12 @@ private:
 	//keep snowfall + snowdrift around player
 	void UpdateEffects(UWorld& Owner);
 
-	//swap flake material
-	void SwapFlakes(bool bSwap);
+	//falling snow, Side = boxes per side, 0 = none
+	void UpdateSnowfall(UWorld& Owner, int32 Side);
+	//every frame: place, time, wind, daylight, cover switch
+	void UpdateFlakes(UWorld& Owner, const FVector& Middle, float DeltaSeconds);
+	//a box's flakes at full fall, counted in copies of the mesh
+	float BoxCopies(const UWorld& Owner) const;
 
 	//rain mute
 	void ApplyRainMute(bool bMute);
@@ -322,8 +327,6 @@ private:
 
 	TWeakObjectPtr<UWorld> World;
 	TWeakObjectPtr<UMaterialParameterCollection> Collection;
-	//square of snowfall boxes
-	TArray<TWeakObjectPtr<UNiagaraComponent>> SnowfallComponents;
 	TWeakObjectPtr<UNiagaraComponent> DriftComponent;
 	TArray<TWeakObjectPtr<UNiagaraComponent>> HiddenRain;
 	TArray<TWeakObjectPtr<UNiagaraComponent>> HiddenSnow;
@@ -345,8 +348,17 @@ private:
 	FDelegateHandle PostTickHandle;
 	FDelegateHandle TickStartHandle;
 
-	//snowfall shift
 	FWinterSettings Current;
+
+	//snowfall shift
+	FVector2D BoxShift = FVector2D::ZeroVector;
+	FVector2D BoxShiftTarget = FVector2D::ZeroVector;
+	FVector LastShiftEye = FVector::ZeroVector;
+	FVector2D LastShiftView = FVector2D::ZeroVector;
+	FVector2D CachedOpenOffset = FVector2D::ZeroVector;
+	double LastShiftSearchTime = -100.0;
+	bool bShiftCacheValid = false;
+	bool bCachedOpenFound = false;
 
 	//current weather is listed
 	bool bWeatherSnows = true;
@@ -356,13 +368,18 @@ private:
 	bool Falls() const { return Current.bSnowfall && (Falling > 0.0f || Presence > 0.0f); }
 	uint32 MutedList = 0;    //list used for the swap
 	float SnowStrength = 0.5f;
-	//flake material swap
+	//falling snow: copies of one mesh around the player
+	TWeakObjectPtr<AActor> FlakeHolder;
+	TArray<TWeakObjectPtr<UStaticMeshComponent>> FlakeCopies;
 	TStrongObjectPtr<UMaterialInstanceDynamic> Flakes;
-	TStrongObjectPtr<UMaterialInterface> GameFlakes;
-	TArray<TWeakObjectPtr<UNiagaraSpriteRendererProperties>> SwappedRenderers;
+	int32 FlakeSide = 0;
+	int32 FlakePerBox = 0;
 	TWeakObjectPtr<UTexture> RoofTexture;
 	TWeakObjectPtr<UTexture> TerrainTexture;
 	bool bWarnedFlakes = false;
+	//cm the wind has carried the flakes
+	double FlakeDrift = 0.0;
+	double FlakeTime = 0.0;
 	//the drift under a roof (0 = covered)
 	float DriftCoverTarget = 1.0f;
 	float DriftCover = 1.0f;
@@ -378,7 +395,9 @@ private:
 	FDrivenScalar WindMicroStrength{TEXT("WindMicroStrength")};
 
 	int32 RefreshCount = 0;
-	bool bWarnedAsset = false;
+	//what the effects were last told
+	FLinearColor LastDriftColor = FLinearColor(-1.0f, -1.0f, -1.0f, -1.0f);
+	float LastDriftWind = -1.0e9f;
 	bool bWarnedDriftAsset = false;
 	bool bWarnedCollection = false;
 };

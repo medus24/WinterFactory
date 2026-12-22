@@ -25,6 +25,8 @@
 #include "InstanceData.h"
 #include "Materials/MaterialParameterCollection.h"
 #include "Materials/MaterialParameterCollectionInstance.h"
+#include "Materials/MaterialInterface.h"
+#include "PhysicalMaterials/PhysicalMaterial.h"
 #include "UObject/UnrealType.h"
 #include "UObject/UObjectHash.h"
 #include "UObject/UObjectIterator.h"
@@ -158,8 +160,8 @@ EWinterMark FWinterMarkRules::GetMark(const EWinterGroup Group, const FWinterSet
 	case EWinterGroup::Rail:         return Snowy(Settings.bRailSnow);
 	case EWinterGroup::Production:   return Snowy(Settings.bProductionSnow);
 	case EWinterGroup::OtherBuilding:return Snowy(Settings.bOtherSnow);
-	case EWinterGroup::Vehicle:      return Settings.bIcedVehicles ? EWinterMark::Frost : EWinterMark::Vanilla;
-	case EWinterGroup::Item:         return Settings.bFrozenItems ? EWinterMark::Frost : EWinterMark::Vanilla;
+	case EWinterGroup::Vehicle:      return Settings.bIcedVehicles ? EWinterMark::Vehicle : EWinterMark::Vanilla;
+	case EWinterGroup::Item:         return Snowy(Settings.bFrozenItems);
 	default:                         return EWinterMark::None;
 	}
 }
@@ -196,9 +198,12 @@ bool FWinterMarkRules::IsComponentOwner(const UClass* ActorClass)
 namespace
 {
 
-	constexpr int32 FrostBit = 64;
-	constexpr int32 VehicleBit = 128;
+	//marks a vehicle, the shader tests the same value
+	constexpr int32 VehicleBits = 64 | 128;
 	constexpr int32 GameBits = 0x0F;
+
+	//a sweep over many frames
+	constexpr double SweepBudget = 0.001;
 
 	const TCHAR* const HighlightCollectionPath = WinterGame::ModCollection;
 	const FName HighlightParameterName(TEXT("HighlightMark"));
@@ -250,7 +255,7 @@ namespace
 //world check
 bool FWinterStencilMarker::IsRunning() const
 {
-	return World.IsValid();
+	return World.IsValid() && !bPaused;
 }
 
 //start mod
@@ -262,13 +267,43 @@ void FWinterStencilMarker::Start(UWorld& InWorld, const FWinterSettings& Setting
 		return;
 	}
 
+	//back from a pause the other marks are still on
+	const bool bResume = bPaused;
+	bPaused = false;
 	World = &InWorld;
 	Current = Settings;
-	EnsureCustomDepth();
+	if (!bResume)
+	{
+		EnsureCustomDepth();
+	}
+	Bind(InWorld);
+
+	SweepWorld(false);
+}
+
+void FWinterStencilMarker::Bind(UWorld& InWorld)
+{
 	RunningMarkers().AddUnique(this);
-
 	SpawnHandle = InWorld.AddOnActorSpawnedHandler(FOnActorSpawned::FDelegate::CreateRaw(this, &FWinterStencilMarker::OnActorSpawned));
+}
 
+void FWinterStencilMarker::Pause(const FWinterSettings& Settings)
+{
+	if (!IsRunning())
+	{
+		return;
+	}
+	Unbind();
+	Pending.Reset();
+	Retry.Reset();
+	//drawn twice
+	RemoveGlass();
+	Glass.Reset();
+	SetHighlightMark(EWinterMark::None);
+	HighlightedActor.Reset();
+	Current = Settings;
+	bPaused = true;
+	//takes the vehicle marks off, then nothing runs
 	SweepWorld(false);
 }
 
@@ -288,6 +323,7 @@ void FWinterStencilMarker::Apply(const FWinterSettings& Settings)
 		|| Settings.bProductionSnow != Current.bProductionSnow
 		|| Settings.bOtherSnow != Current.bOtherSnow
 		|| Settings.bFrozenItems != Current.bFrozenItems
+		|| Settings.bFlatSnow != Current.bFlatSnow
 		|| Settings.bIcedVehicles != Current.bIcedVehicles;
 	Current = Settings;
 
@@ -301,13 +337,16 @@ void FWinterStencilMarker::Apply(const FWinterSettings& Settings)
 //stop mod
 void FWinterStencilMarker::Stop()
 {
-	if (!IsRunning())
+	if (!World.IsValid())
 	{
 		return;
 	}
 
 	Unbind();
 	SetHighlightMark(EWinterMark::None);
+	RemoveGlass();
+	//also from a pause: clear everything
+	bPaused = false;
 	SweepWorld(true);
 
 	//return flags to default
@@ -326,7 +365,7 @@ void FWinterStencilMarker::Stop()
 //shutdown mod
 void FWinterStencilMarker::Shutdown()
 {
-	if (!IsRunning())
+	if (!World.IsValid())
 	{
 		return;
 	}
@@ -375,17 +414,24 @@ void FWinterStencilMarker::StopVehicleWatch()
 void FWinterStencilMarker::ResetState()
 {
 	World.Reset();
+	bPaused = false;
 	Collection.Reset();
 	HighlightedActor.Reset();
 	Vehicles.Reset();
 	bVehicleLit = false;
 	Pending.Reset();
 	Retry.Reset();
+	Unswept.Reset();
 	ComponentOwners.Reset();
 	DecalsOff.Empty();
+	PlainItems.Empty();
+	Glazed.Empty();
+	Glass.Reset();
+	GlassMaterials.Empty();
 	RefreshCount = 0;
 	InstanceManager.Reset();
 	InstanceManagerSeen = -1;
+	NextVisual = INDEX_NONE;
 	ClassInfos.Reset();
 	GroupOfMesh.Reset();
 	UnmappedMeshes.Empty();
@@ -443,7 +489,7 @@ EWinterGroup FWinterStencilMarker::GetGroupOfMesh(const UStaticMesh* Mesh)
 		{
 			ScannedClasses = BuildableClasses.Num();
 			UnmappedMeshes.Empty();
-			RebuildMeshGroups();
+			RebuildMeshGroups(BuildableClasses);
 
 			if (const EWinterGroup* Found = GroupOfMesh.Find(Mesh))
 			{
@@ -462,17 +508,14 @@ EWinterGroup FWinterStencilMarker::GetGroupOfMesh(const UStaticMesh* Mesh)
 }
 
 //mesh -> group
-void FWinterStencilMarker::RebuildMeshGroups()
+void FWinterStencilMarker::RebuildMeshGroups(const TArray<UClass*>& BuildableClasses)
 {
-
-	UClass* BuildableBase = AFGBuildable::StaticClass();
 	GroupOfMesh.Reset();
 
 	//lightweight data first
-	for (TObjectIterator<UClass> It; It; ++It)
+	for (UClass* BuildableClass : BuildableClasses)
 	{
-		UClass* BuildableClass = *It;
-		if (!BuildableClass->IsChildOf(BuildableBase) || BuildableClass->HasAnyClassFlags(CLASS_Abstract | CLASS_NewerVersionExists | CLASS_Deprecated))
+		if (BuildableClass->HasAnyClassFlags(CLASS_Abstract | CLASS_NewerVersionExists | CLASS_Deprecated))
 		{
 			continue;
 		}
@@ -495,10 +538,9 @@ void FWinterStencilMarker::RebuildMeshGroups()
 	}
 
 	//then every mesh the class refers to
-	for (TObjectIterator<UClass> It; It; ++It)
+	for (UClass* BuildableClass : BuildableClasses)
 	{
-		UClass* BuildableClass = *It;
-		if (!BuildableClass->IsChildOf(BuildableBase) || BuildableClass->HasAnyClassFlags(CLASS_Abstract | CLASS_NewerVersionExists | CLASS_Deprecated))
+		if (BuildableClass->HasAnyClassFlags(CLASS_Abstract | CLASS_NewerVersionExists | CLASS_Deprecated))
 		{
 			continue;
 		}
@@ -565,7 +607,7 @@ void FWinterStencilMarker::RestoreCustomDepth()
 }
 
 //apply mark to mesh
-void FWinterStencilMarker::ApplyMark(UMeshComponent* Component, const EWinterMark Mark, const bool bVehicle)
+void FWinterStencilMarker::ApplyMark(UMeshComponent* Component, const EWinterMark Mark)
 {
 	if (!Component)
 	{
@@ -579,27 +621,29 @@ void FWinterStencilMarker::ApplyMark(UMeshComponent* Component, const EWinterMar
 		{
 			Component->SetReceivesDecals(false);
 			DecalsOff.Add(Component);
+			++Changes;
 		}
 	}
 	else if (DecalsOff.Remove(Component) > 0)
 	{
 		Component->SetReceivesDecals(true);
+		++Changes;
 	}
 
 	const bool bDrawn = Component->bRenderCustomDepth;
 	const int32 Value = Component->CustomDepthStencilValue;
 
 	//bits unavailable check
-	if (bDrawn && (Value & ~(FrostBit | VehicleBit | GameBits)) != 0)
+	if (bDrawn && (Value & ~(VehicleBits | GameBits)) != 0)
 	{
 		return;
 	}
 
-	//frost bits + game outline bits
-	const bool bFrost = Mark == EWinterMark::Frost;
+	//vehicle bits + game outline bits
+	const bool bVehicle = Mark == EWinterMark::Vehicle && !bPaused;
 	const int32 GameValue = bDrawn ? (Value & GameBits) : 0;
-	const int32 Wanted = (bFrost ? FrostBit : 0) | (bFrost && bVehicle ? VehicleBit : 0) | GameValue;
-	const bool bWantDrawn = bFrost || GameValue != 0;
+	const int32 Wanted = (bVehicle ? VehicleBits : 0) | GameValue;
+	const bool bWantDrawn = bVehicle || GameValue != 0;
 
 	if (!bWantDrawn)
 	{
@@ -607,6 +651,7 @@ void FWinterStencilMarker::ApplyMark(UMeshComponent* Component, const EWinterMar
 		{
 			Component->SetRenderCustomDepth(false);
 			Component->SetCustomDepthStencilValue(0);
+			++Changes;
 		}
 		return;
 	}
@@ -618,6 +663,116 @@ void FWinterStencilMarker::ApplyMark(UMeshComponent* Component, const EWinterMar
 
 	Component->SetCustomDepthStencilValue(Wanted);
 	Component->SetRenderCustomDepth(true);
+	++Changes;
+}
+
+void FWinterStencilMarker::SetPlain(UMeshComponent* Component, const bool bPlain)
+{
+	if (!Component)
+	{
+		return;
+	}
+	if (bPlain)
+	{
+		if (Component->bCastContactShadow)
+		{
+			PlainItems.Add(Component, true);
+			Component->SetCastContactShadow(false);
+			++Changes;
+		}
+		return;
+	}
+	if (PlainItems.Remove(Component) > 0)
+	{
+		Component->SetCastContactShadow(true);
+		++Changes;
+	}
+}
+
+//the game tags its glass, and only see-through ones miss the decal
+bool FWinterStencilMarker::IsGlass(const UMaterialInterface* Material)
+{
+	if (const bool* Known = GlassMaterials.Find(Material))
+	{
+		return *Known;
+	}
+	static const FName GlassSurface(TEXT("PhysMat_Glass"));
+	const UPhysicalMaterial* Surface = Material->GetPhysicalMaterial();
+	const bool bGlass = IsTranslucentBlendMode(*Material) && Surface && Surface->GetFName() == GlassSurface;
+	GlassMaterials.Add(Material, bGlass);
+	return bGlass;
+}
+
+void FWinterStencilMarker::ApplyGlass(UMeshComponent* Component)
+{
+	UMaterialInterface* Layer = Glass.Get();
+	if (!Layer || !Component || !Component->IsA<UStaticMeshComponent>())
+	{
+		return;
+	}
+
+	uint64 Slots = 0;
+	const int32 Count = FMath::Min(Component->GetNumMaterials(), 64);
+	for (int32 Slot = 0; Slot < Count; ++Slot)
+	{
+		const UMaterialInterface* Material = Component->GetMaterial(Slot);
+		if (!Material || !IsGlass(Material))
+		{
+			continue;
+		}
+		if (Component->MaterialSlotsOverlayMaterial.Num() <= Slot)
+		{
+			Component->MaterialSlotsOverlayMaterial.SetNum(Slot + 1);
+		}
+		//someone else's layer stays
+		if (!Component->MaterialSlotsOverlayMaterial[Slot])
+		{
+			Component->MaterialSlotsOverlayMaterial[Slot] = Layer;
+			Slots |= 1ull << Slot;
+		}
+	}
+
+	if (Slots != 0)
+	{
+		Glazed.FindOrAdd(Component) |= Slots;
+		Component->MarkRenderStateDirty();
+		++Changes;
+	}
+}
+
+void FWinterStencilMarker::RemoveGlass()
+{
+	for (const TPair<TWeakObjectPtr<UMeshComponent>, uint64>& Pair : Glazed)
+	{
+		UMeshComponent* Component = Pair.Key.Get();
+		if (!Component)
+		{
+			continue;
+		}
+		for (int32 Slot = 0; Slot < Component->MaterialSlotsOverlayMaterial.Num(); ++Slot)
+		{
+			if (Pair.Value & (1ull << Slot))
+			{
+				Component->MaterialSlotsOverlayMaterial[Slot] = nullptr;
+			}
+		}
+		Component->MarkRenderStateDirty();
+	}
+	Glazed.Empty();
+}
+
+void FWinterStencilMarker::SetGlass(UMaterialInterface* Material)
+{
+	if (!IsRunning() || Glass.Get() == Material)
+	{
+		return;
+	}
+	RemoveGlass();
+	Glass = Material;
+	if (Material)
+	{
+		SweepWorld(false);
+	}
 }
 
 //mark every mesh of an actor
@@ -635,13 +790,21 @@ bool FWinterStencilMarker::ApplyToActor(AActor* Actor, const FClassInfo& Info, c
 	for (UMeshComponent* Mesh : Meshes)
 	{
 		const bool bScreen = !bClear && Info.Group == EWinterGroup::Sign && FWinterMarkRules::IsSignScreen(Actor, Mesh);
-		ApplyMark(Mesh, bScreen ? EWinterMark::Vanilla : Mark, Info.Group == EWinterGroup::Vehicle);
+		ApplyMark(Mesh, bScreen ? EWinterMark::Vanilla : Mark);
+		if (!bClear && Info.Group != EWinterGroup::Item && Info.Group != EWinterGroup::Vehicle)
+		{
+			ApplyGlass(Mesh);
+		}
+		if (Info.Group == EWinterGroup::Item)
+		{
+			SetPlain(Mesh, !bClear && !bPaused && Current.bFlatSnow && Mark == EWinterMark::None);
+		}
 	}
 
 	if (!bClear)
 	{
 		//vehicle mark
-		if (Info.Group == EWinterGroup::Vehicle && Mark == EWinterMark::Frost)
+		if (Mark == EWinterMark::Vehicle && !bPaused)
 		{
 			TrackVehicle(Actor);
 		}
@@ -650,30 +813,48 @@ bool FWinterStencilMarker::ApplyToActor(AActor* Actor, const FClassInfo& Info, c
 }
 
 //lightweight buildables
-void FWinterStencilMarker::ApplyToInstanceManager(const bool bClear)
+bool FWinterStencilMarker::ApplyToInstanceManager(const bool bClear)
 {
 	AActor* Manager = InstanceManager.Get();
 	if (!Manager)
 	{
-		return;
+		return false;
 	}
 
-	//only when components were added
+	//again from the start when components were added
 	const int32 Count = Manager->GetComponents().Num();
-	if (!bClear && Count == InstanceManagerSeen)
+	if (bClear || Count != InstanceManagerSeen)
 	{
-		return;
+		InstanceManagerSeen = Count;
+		NextVisual = 0;
 	}
-	InstanceManagerSeen = Count;
+	if (NextVisual == INDEX_NONE)
+	{
+		return false;
+	}
 
 	TInlineComponentArray<ULightweightHierarchicalInstancedStaticMeshComponent*> Visuals;
 	Manager->GetComponents(Visuals);
 
-	for (ULightweightHierarchicalInstancedStaticMeshComponent* Visual : Visuals)
+	for (; NextVisual < Visuals.Num(); ++NextVisual)
 	{
-		const EWinterMark Mark = bClear ? EWinterMark::None : FWinterMarkRules::GetMark(GetGroupOfMesh(Visual->GetStaticMesh()), Current);
-		ApplyMark(Visual, Mark, GetGroupOfMesh(Visual->GetStaticMesh()) == EWinterGroup::Vehicle);
+		//clearing is done at once
+		if (!bClear && !WinterAskFrame(EWinterWork::Marks, WinterShare::LightweightMark))
+		{
+			return true;
+		}
+		ULightweightHierarchicalInstancedStaticMeshComponent* Visual = Visuals[NextVisual];
+		const EWinterGroup Group = GetGroupOfMesh(Visual->GetStaticMesh());
+		const int32 Before = Changes;
+		ApplyMark(Visual, bClear ? EWinterMark::None : FWinterMarkRules::GetMark(Group, Current));
+		if (!bClear)
+		{
+			ApplyGlass(Visual);
+		}
+		WinterUseFrame((Changes - Before) * WinterShare::LightweightMark);
 	}
+	NextVisual = INDEX_NONE;
+	return false;
 }
 
 //every actor in the world
@@ -688,6 +869,8 @@ void FWinterStencilMarker::SweepWorld(const bool bClear)
 	bMeshGroupsFresh = false;
 	InstanceManager.Reset();
 	InstanceManagerSeen = -1;
+	NextVisual = INDEX_NONE;
+	Unswept.Reset();
 	if (!bClear)
 	{
 		ComponentOwners.Reset();
@@ -700,7 +883,11 @@ void FWinterStencilMarker::SweepWorld(const bool bClear)
 
 		if (Info.Kind == EOwnerKind::InstanceManager)
 		{
-			InstanceManager = Actor;
+			//lightweight buildings are never vehicles
+			if (!bPaused)
+			{
+				InstanceManager = Actor;
+			}
 			continue;
 		}
 		if (Info.Group == EWinterGroup::None)
@@ -708,14 +895,61 @@ void FWinterStencilMarker::SweepWorld(const bool bClear)
 			continue;
 		}
 
-		ApplyToActor(Actor, Info, bClear);
-		if (!bClear && Info.Kind == EOwnerKind::ComponentOwner)
+		//a pause only concerns these
+		if (bPaused && Info.Group != EWinterGroup::Vehicle && Info.Group != EWinterGroup::Item)
+		{
+			continue;
+		}
+
+		//clearing at once, marking over many frames
+		if (bClear)
+		{
+			ApplyToActor(Actor, Info, true);
+		}
+		else
+		{
+			Unswept.Add(Actor);
+		}
+	}
+
+	if (bClear)
+	{
+		ApplyToInstanceManager(true);
+	}
+	else
+	{
+		WakeTicker();
+	}
+}
+
+bool FWinterStencilMarker::SweepStep()
+{
+	const double Begun = FPlatformTime::Seconds();
+	while (!Unswept.IsEmpty() && FPlatformTime::Seconds() - Begun < SweepBudget && WinterAskFrame(EWinterWork::Marks, WinterShare::Mark))
+	{
+		AActor* Actor = Unswept.Pop(EAllowShrinking::No).Get();
+		if (!Actor)
+		{
+			continue;
+		}
+		const FClassInfo Info = GetClassInfo(Actor->GetClass());
+		const int32 Before = Changes;
+		ApplyToActor(Actor, Info, false);
+		WinterUseFrame((Changes - Before) * WinterShare::Mark);
+		if (Info.Kind == EOwnerKind::ComponentOwner)
 		{
 			ComponentOwners.Add({ Actor, Actor->GetComponents().Num() });
 		}
 	}
+	return !Unswept.IsEmpty();
+}
 
-	ApplyToInstanceManager(bClear);
+void FWinterStencilMarker::WakeTicker()
+{
+	if (!PendingTicker.IsValid())
+	{
+		PendingTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FWinterStencilMarker::ProcessPending), 0.0f);
+	}
 }
 
 //new actor
@@ -740,18 +974,14 @@ void FWinterStencilMarker::OnActorSpawned(AActor* Actor)
 
 	//add to queue
 	Pending.Add(Actor);
-	if (!PendingTicker.IsValid())
-	{
-		PendingTicker = FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateRaw(this, &FWinterStencilMarker::ProcessPending), 0.0f);
-	}
+	WakeTicker();
 }
 
-//mark new actors next frame
+//mark new actors next frame, then the sweep
 bool FWinterStencilMarker::ProcessPending(float /*DeltaTime*/)
 {
 	TArray<TWeakObjectPtr<AActor>> Batch = MoveTemp(Pending);
 	Pending.Reset();
-	PendingTicker.Reset();
 
 	for (const TWeakObjectPtr<AActor>& Weak : Batch)
 	{
@@ -772,7 +1002,14 @@ bool FWinterStencilMarker::ProcessPending(float /*DeltaTime*/)
 		}
 	}
 
-	return false;
+	const bool bSweeping = SweepStep();
+	const bool bInstances = ApplyToInstanceManager(false);
+	const bool bMore = bSweeping || bInstances || !Pending.IsEmpty();
+	if (!bMore)
+	{
+		PendingTicker.Reset();
+	}
+	return bMore;
 }
 
 //called by the outline hooks
@@ -793,18 +1030,18 @@ void FWinterStencilMarker::NotifyOutlineChanged(AActor* Actor, UMeshComponent* O
 	}
 }
 
-//frost vs highlight
+//vehicle mark vs highlight
 void FWinterStencilMarker::ReapplyForOutline(AActor* Actor, UMeshComponent* OnlyComponent, const bool bShown)
 {
 	const FClassInfo Info = GetClassInfo(Actor->GetClass());
-	const bool bFrosted = Info.Group != EWinterGroup::None && FWinterMarkRules::GetMark(Info.Group, Current) == EWinterMark::Frost;
+	const bool bVehicle = Info.Group != EWinterGroup::None && FWinterMarkRules::GetMark(Info.Group, Current) == EWinterMark::Vehicle;
 
 	if (bShown)
 	{
-		if (bFrosted)
+		if (bVehicle)
 		{
 			HighlightedActor = Actor;
-			SetHighlightMark(EWinterMark::Frost);
+			SetHighlightMark(EWinterMark::Vehicle);
 		}
 		return;
 	}
@@ -816,20 +1053,20 @@ void FWinterStencilMarker::ReapplyForOutline(AActor* Actor, UMeshComponent* Only
 		SetHighlightMark(EWinterMark::None);
 	}
 
-	//put frost back
-	if (!bFrosted)
+	//put the mark back
+	if (!bVehicle)
 	{
 		return;
 	}
 	if (OnlyComponent)
 	{
-		ApplyMark(OnlyComponent, EWinterMark::Frost, Info.Group == EWinterGroup::Vehicle);
+		ApplyMark(OnlyComponent, EWinterMark::Vehicle);
 		return;
 	}
 	ApplyToActor(Actor, Info, false);
 }
 
-//highlighted frosted thing
+//highlighted vehicle
 void FWinterStencilMarker::SetHighlightMark(const EWinterMark Mark)
 {
 	UWorld* Owner = World.Get();
@@ -850,14 +1087,14 @@ void FWinterStencilMarker::SetHighlightMark(const EWinterMark Mark)
 		Collection = Asset;
 	}
 
-	const float Value = Mark == EWinterMark::Frost ? 1.0f : 0.0f;
+	const float Value = Mark == EWinterMark::Vehicle ? 1.0f : 0.0f;
 	if (UMaterialParameterCollectionInstance* Instance = Owner->GetParameterCollectionInstance(Asset))
 	{
 		Instance->SetScalarParameterValue(HighlightParameterName, Value);
 	}
 }
 
-//watch frosted vehicle
+//watch a marked vehicle
 void FWinterStencilMarker::TrackVehicle(AActor* Actor)
 {
 	if (!Vehicles.ContainsByPredicate([Actor](const FWatchedVehicle& Watched) { return Watched.Actor.Get() == Actor; }))
@@ -879,7 +1116,7 @@ void FWinterStencilMarker::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*Tic
 		return;
 	}
 
-	const EWinterMark Mark = EWinterMark::Frost;
+	const EWinterMark Mark = EWinterMark::Vehicle;
 	AActor* LitVehicle = nullptr;
 
 	for (int32 Index = Vehicles.Num() - 1; Index >= 0; --Index)
@@ -914,7 +1151,7 @@ void FWinterStencilMarker::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*Tic
 				Watched.SeenComponents = -1;
 				continue;
 			}
-			if (Mesh->bRenderCustomDepth && Mesh->CustomDepthStencilValue == (FrostBit | VehicleBit))
+			if (Mesh->bRenderCustomDepth && Mesh->CustomDepthStencilValue == VehicleBits)
 			{
 				continue;
 			}
@@ -923,7 +1160,7 @@ void FWinterStencilMarker::OnPostActorTick(UWorld* TickedWorld, ELevelTick /*Tic
 				LitVehicle = Vehicle;
 				continue;
 			}
-			ApplyMark(Mesh, Mark, /*bVehicle=*/true);
+			ApplyMark(Mesh, Mark);
 		}
 	}
 
@@ -977,6 +1214,21 @@ void FWinterStencilMarker::Refresh()
 				It.RemoveCurrent();
 			}
 		}
+		for (auto It = Glazed.CreateIterator(); It; ++It)
+		{
+			if (!It.Key().IsValid())
+			{
+				It.RemoveCurrent();
+			}
+		}
+		GlassMaterials.Empty();
+		for (auto It = PlainItems.CreateIterator(); It; ++It)
+		{
+			if (!It.Key().IsValid())
+			{
+				It.RemoveCurrent();
+			}
+		}
 	}
 
 	//actors that had no mesh yet
@@ -993,7 +1245,10 @@ void FWinterStencilMarker::Refresh()
 		}
 	}
 
-	ApplyToInstanceManager(false);
+	if (ApplyToInstanceManager(false))
+	{
+		WakeTicker();
+	}
 
 	//new conveyor items
 	for (int32 Index = ComponentOwners.Num() - 1; Index >= 0; --Index)

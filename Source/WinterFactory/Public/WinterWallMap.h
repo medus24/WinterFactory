@@ -1,12 +1,13 @@
 #pragma once
 
 #include "CoreMinimal.h"
-#include "Tasks/Task.h"
+#include "Async/Future.h"
 #include "Containers/Ticker.h"
 #include "UObject/ObjectKey.h"
 #include "UObject/StrongObjectPtr.h"
 #include "WinterWallSolve.h"
 
+class FQueuedThreadPool;
 class ULightweightHierarchicalInstancedStaticMeshComponent;
 class UMaterialParameterCollection;
 class UStaticMesh;
@@ -36,6 +37,9 @@ public:
 	bool IsRunning() const { return bRunning; }
 	void Start(UWorld& InWorld);
 	void Stop();
+
+	//the world just loaded: the first scan is done at once
+	void AfterLoad() { bLoading = true; }
 
 	//4x per second
 	void Update(float InRange, float InStretch);
@@ -114,7 +118,7 @@ private:
 		FIntPoint Tile;
 		uint32 Signature;
 		float Stretch;
-		UE::Tasks::TTask<TSharedPtr<FResult>> Result;
+		TFuture<TSharedPtr<FResult>> Result;
 	};
 
 	using FMeshList = TArray<TWeakObjectPtr<ULightweightHierarchicalInstancedStaticMeshComponent>>;
@@ -122,7 +126,7 @@ private:
 	bool EnsureTextures();
 	void ReadPieceKinds();
 	static TSharedPtr<const FShape> ReadShape(UStaticMesh& Mesh, bool bStops);
-	void ListPieceMeshes(FMeshList& Out) const;
+	bool ListPieceMeshes(FMeshList& Out) const;
 
 	//scan over frames
 	void StartScan(const FVector& Where);
@@ -177,11 +181,15 @@ private:
 	int32 WatchDelay = 0;
 	bool bWatching = false;
 	bool bPiecesChanged = false;
+	bool bRecheck = false;              //after loading
+	bool bLoading = false;              //scan not rationed yet
+	int32 Updates = 0;
 
 	TMap<FIntPoint, FTile> Tiles;
 	TArray<int32> FreeSlots;
 	TArray<FIntPoint> Queue;            //nearest last
 	TArray<FJob> Jobs;
+	FQueuedThreadPool* Solvers = nullptr;   //own threads, while running
 	FIntPoint PlannedTile = FIntPoint::ZeroValue;
 
 	bool bWarnedFull = false;
